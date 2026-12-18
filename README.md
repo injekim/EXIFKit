@@ -217,17 +217,7 @@ All issues discovered during development and initial audit have been resolved:
 
 13. **ISOBMFF iinf children not parsed** (ISOBMFF.swift) — `iinf` was not listed as a container type, so its `infe` children were never parsed. HEIF write/strip couldn't locate the Exif item ID. Fixed by adding `iinf` to container types with a 6-byte skip (version/flags + entry_count).
 
-### Review fixes (source-breaking: `setGPSCoordinates` now `throws`)
-
-- `setGPSCoordinates` throws on NaN/infinite or out-of-range latitude, longitude or altitude instead of writing garbage or trapping; GPS seconds no longer round up to 60
-- Rewrites of JPEG, PNG and HEIF EXIF blocks keep unchanged values at their offsets, so offset-based MakerNotes (Canon, Sony, Panasonic…) stay valid; replaced values are zeroed. Fujifilm's ~64 KB padded blocks are trimmed when an edit would overflow APP1
-- `ifd1` edits are written; removing a sub-IFD zeroes it
-- Unchanged entries are copied as they were (type, count, padding), so a no-op write returns the same bytes, even for ASCII stored without its NUL (Leica); bytes another IFD still points at are never zeroed
-- Strip keeps RAW files decodable and also removes XMP, IPTC, identifying tags and the metadata of embedded previews and MPF images
-- Reading drops unreadable entries instead of failing, reads values over 10 MB, and caps the bytes one IFD may read at the file size
-- `read(from: URL)` trusts the file's contents over its extension; ORF/RW2 parse their IFD1 thumbnail
-- `dump` no longer traps on zero or tiny exposure times; rationals clamp instead of trapping
-- Swift 6.0 toolchains (Xcode 16) build the package
+Later fixes, and the source-breaking change to `setGPSCoordinates` (it now `throws`), are in [CHANGELOG.md](CHANGELOG.md).
 
 ## Known Limitations
 
