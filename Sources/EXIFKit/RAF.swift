@@ -86,6 +86,28 @@ public struct RAFContainer {
         }
     }
 
+    /// Strip a RAF like the other RAW formats. LibRaw reads Fujifilm's colour data from the preview
+    /// JPEG's EXIF MakerNote, so that EXIF IFD stays; GPS and identifying tags go, as do the preview's
+    /// XMP/IPTC and the metadata of the MPF images after it. The RAF header and CFA directory are
+    /// left as they are: on recent bodies that directory repeats the artist, copyright, capture
+    /// time and time zone, and body and lens serial numbers.
+    /// shortcut: the CFA directory isn't scrubbed; it would need its record format and a decode check per body.
+    public static func stripEXIF(from data: Data) throws -> Data {
+        var structure = try readEXIF(from: data)
+        structure.removeIdentifyingMetadata(keepingExifIFD: true)
+        var result = try writeEXIF(structure, to: data)
+        JPEGContainer.scrubEmbeddedMetadata(in: &result, includingEXIF: false)
+
+        // Past the preview's own EXIF segment (the first after SOI), every EXIF block is another image's
+        let jpegStart = try findEmbeddedJPEG(in: result).offset
+        let app1 = result.startIndex + jpegStart + 2
+        guard app1 + 4 <= result.endIndex, result[app1] == 0xFF, result[app1 + 1] == 0xE1 else {
+            throw EXIFError.writeFailed("RAF: the preview JPEG doesn't start with its EXIF segment")
+        }
+        JPEGContainer.scrubEmbeddedMetadata(in: &result, from: jpegStart + 4 + (Int(result[app1 + 2]) << 8 | Int(result[app1 + 3])))
+        return result
+    }
+
     // MARK: - Helpers
 
     private struct JPEGInfo {

@@ -17,7 +17,8 @@ public struct ISOBMFFBox: Sendable {
     /// 4-character box type (e.g., "ftyp", "moov", "meta", "uuid")
     public let type: String
 
-    /// Raw payload data (after the header, not including children)
+    /// Raw payload data (after the header, not including children).
+    /// Empty for `mdat`, whose contents are only addressed by file offset and aren't copied.
     public let data: Data
 
     /// Child boxes (if this is a container box)
@@ -93,6 +94,15 @@ public struct ISOBMFFBox: Sendable {
 /// a tree structure. Unknown boxes are preserved as opaque blobs.
 public struct ISOBMFFParser {
 
+    /// An empty XMP packet padded with spaces to `length` bytes (zeros if it doesn't fit), to blank
+    /// an XMP item or box in place without leaving readers an invalid packet
+    static func blankXMPPacket(length: Int) -> Data {
+        let head = Data("<?xpacket begin=\"\u{FEFF}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?><x:xmpmeta xmlns:x=\"adobe:ns:meta/\"/>".utf8)
+        let tail = Data("<?xpacket end=\"w\"?>".utf8)
+        guard length >= head.count + tail.count else { return Data(count: length) }
+        return head + Data(repeating: 0x20, count: length - head.count - tail.count) + tail
+    }
+
     /// Known container box types that contain child boxes
     private static let containerTypes: Set<String> = [
         "moov", "trak", "mdia", "minf", "stbl", "dinf",
@@ -142,14 +152,9 @@ public struct ISOBMFFParser {
                 // Extended size (8 bytes)
                 guard pos + 16 <= data.count else { break }
                 headerSize = 16
-                let extSize = UInt64(data[data.startIndex + pos + 8]) << 56 |
-                              UInt64(data[data.startIndex + pos + 9]) << 48 |
-                              UInt64(data[data.startIndex + pos + 10]) << 40 |
-                              UInt64(data[data.startIndex + pos + 11]) << 32 |
-                              UInt64(data[data.startIndex + pos + 12]) << 24 |
-                              UInt64(data[data.startIndex + pos + 13]) << 16 |
-                              UInt64(data[data.startIndex + pos + 14]) << 8 |
-                              UInt64(data[data.startIndex + pos + 15])
+                var reader = ByteReader(data: data, byteOrder: .bigEndian)
+                try reader.seek(to: pos + 8)
+                let extSize = try UInt64(reader.readUInt32()) << 32 | UInt64(reader.readUInt32())
                 boxSize = Int(clamping: extSize)
             } else if size == 0 {
                 // Box extends to end of data
@@ -169,7 +174,8 @@ public struct ISOBMFFParser {
             let payloadLength = boxSize - headerSize
             let payloadData: Data
 
-            if payloadLength > 0 && payloadStart + payloadLength <= data.count {
+            // mdat holds the image data and is only ever addressed by offset: don't copy it
+            if type != "mdat" && payloadLength > 0 && payloadStart + payloadLength <= data.count {
                 payloadData = Data(data[(data.startIndex + payloadStart)..<(data.startIndex + payloadStart + payloadLength)])
             } else {
                 payloadData = Data()
@@ -277,22 +283,49 @@ public struct ISOBMFFParser {
 
     /// Find the item ID of the "Exif" item from the iinf box (0 if none)
     static func findExifItemID(in meta: ISOBMFFBox) -> UInt32 {
-        guard let iinf = meta.child(ofType: "iinf") else { return 0 }
+        itemInfos(in: meta).first(where: { $0.type == Data("Exif".utf8) })?.id ?? 0
+    }
 
-        // Each infe box describes an item
-        for infe in iinf.children(ofType: "infe") {
-            // Version 2: item_id(2), version 3: item_id(4); then item_protection_index(2) + item_type(4)
+    /// Each `infe` entry (version 2+): item ID, 4-byte item type, and for "mime" items the content type
+    static func itemInfos(in meta: ISOBMFFBox) -> [(id: UInt32, type: Data, contentType: String?)] {
+        guard let iinf = meta.child(ofType: "iinf") else { return [] }
+
+        return iinf.children(ofType: "infe").compactMap { infe in
+            // Version 2: item_id(2), version 3: item_id(4); then item_protection_index(2) + item_type(4),
+            // item_name (NUL-terminated), and for "mime" content_type (NUL-terminated)
             var reader = ByteReader(data: infe.payloadData, byteOrder: .bigEndian)
             guard let itemID = try? (infe.version ?? 0) >= 3 ? reader.readUInt32() : UInt32(reader.readUInt16()),
                   (try? reader.readUInt16()) != nil,
-                  let itemType = try? reader.readBytes(4) else { continue }
+                  let itemType = try? reader.readBytes(4) else { return nil }
 
-            if itemType == Data("Exif".utf8) {
-                return itemID
+            var contentType: String? = nil
+            if itemType == Data("mime".utf8) {
+                let strings = reader.data.dropFirst(reader.offset).split(separator: 0, omittingEmptySubsequences: false)
+                if strings.count > 1 { contentType = String(decoding: strings[1], as: UTF8.self) }
             }
+            return (itemID, itemType, contentType)
         }
+    }
 
-        return 0
+    /// The primary item's ID (pitm)
+    static func primaryItemID(in meta: ISOBMFFBox) -> UInt32? {
+        guard let pitm = meta.child(ofType: "pitm") else { return nil }
+        var reader = ByteReader(data: pitm.payloadData, byteOrder: .bigEndian)
+        return (pitm.version ?? 0) == 0 ? (try? reader.readUInt16()).map(UInt32.init) : try? reader.readUInt32()
+    }
+
+    /// The items each metadata item describes, from iref "cdsc" (content describes) references
+    static func describedItems(in meta: ISOBMFFBox) -> [UInt32: [UInt32]] {
+        guard let iref = meta.child(ofType: "iref") else { return [:] }
+        let wide = (iref.version ?? 0) != 0 // version 1: 32-bit item IDs
+        var described: [UInt32: [UInt32]] = [:]
+        for reference in iref.children(ofType: "cdsc") {
+            var reader = ByteReader(data: reference.data, byteOrder: .bigEndian)
+            func itemID() throws -> UInt32 { wide ? try reader.readUInt32() : UInt32(try reader.readUInt16()) }
+            guard let from = try? itemID(), let count = try? reader.readUInt16() else { continue }
+            described[from, default: []] += (0..<count).compactMap { _ in try? itemID() }
+        }
+        return described
     }
 
     /// Canon CR3: extract TIFF data from CMT boxes

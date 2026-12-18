@@ -185,89 +185,15 @@ public struct RAWContainer {
         }
     }
 
-    // MARK: - ORF (Olympus RAW Format)
+    // MARK: - ORF / RW2
 
-    /// Olympus uses non-standard magic numbers (0x4F52 or 0x5352).
-    /// We patch the magic to 42, parse as TIFF, then restore it.
+    /// Olympus uses magic 0x4F52 ("OR") or 0x5352 ("SR") instead of 42
     private static func readORF(from data: Data) throws -> TIFFStructure {
-        guard data.count >= 8 else {
-            throw EXIFError.invalidTIFFHeader
-        }
-
-        // Determine byte order
-        let isLittleEndian = data[data.startIndex] == 0x49
-        let byteOrder: ByteOrder = isLittleEndian ? .littleEndian : .bigEndian
-
-        // Read IFD0 offset (bytes 4-7)
-        var reader = ByteReader(data: data, byteOrder: byteOrder)
-        reader.offset = 4
-        let ifd0Offset = try reader.readUInt32()
-
-        // Parse IFD0 directly (bypassing the magic number check)
-        let ifd0 = try IFDReader.readIFD(from: data, at: Int(ifd0Offset), byteOrder: byteOrder)
-
-        // Parse sub-IFDs
-        var ifd1: IFD? = nil
-        if ifd0.nextIFDOffset != 0 {
-            ifd1 = try? IFDReader.readIFD(from: data, at: Int(ifd0.nextIFDOffset), byteOrder: byteOrder)
-        }
-
-        var exifIFD: IFD? = nil
-        if let ptr = ifd0.value(for: Tag.exifIFDPointer)?.uint32Value {
-            exifIFD = try? IFDReader.readIFD(from: data, at: Int(ptr), byteOrder: byteOrder)
-        }
-
-        var gpsIFD: IFD? = nil
-        if let ptr = ifd0.value(for: Tag.gpsIFDPointer)?.uint32Value {
-            gpsIFD = try? IFDReader.readIFD(from: data, at: Int(ptr), byteOrder: byteOrder)
-        }
-
-        return TIFFStructure(
-            byteOrder: byteOrder,
-            ifd0: ifd0,
-            ifd1: ifd1,
-            exifIFD: exifIFD,
-            gpsIFD: gpsIFD
-        )
+        try TIFFParser.parse(data, magic: [0x4F52, 0x5352])
     }
 
-    // MARK: - RW2 (Panasonic RAW Format)
-
-    /// Panasonic uses magic number 0x0055 and is always little-endian.
+    /// Panasonic uses magic 0x0055 instead of 42
     private static func readRW2(from data: Data) throws -> TIFFStructure {
-        guard data.count >= 8 else {
-            throw EXIFError.invalidTIFFHeader
-        }
-
-        let byteOrder: ByteOrder = .littleEndian
-
-        var reader = ByteReader(data: data, byteOrder: byteOrder)
-        reader.offset = 4
-        let ifd0Offset = try reader.readUInt32()
-
-        let ifd0 = try IFDReader.readIFD(from: data, at: Int(ifd0Offset), byteOrder: byteOrder)
-
-        var ifd1: IFD? = nil
-        if ifd0.nextIFDOffset != 0 {
-            ifd1 = try? IFDReader.readIFD(from: data, at: Int(ifd0.nextIFDOffset), byteOrder: byteOrder)
-        }
-
-        var exifIFD: IFD? = nil
-        if let ptr = ifd0.value(for: Tag.exifIFDPointer)?.uint32Value {
-            exifIFD = try? IFDReader.readIFD(from: data, at: Int(ptr), byteOrder: byteOrder)
-        }
-
-        var gpsIFD: IFD? = nil
-        if let ptr = ifd0.value(for: Tag.gpsIFDPointer)?.uint32Value {
-            gpsIFD = try? IFDReader.readIFD(from: data, at: Int(ptr), byteOrder: byteOrder)
-        }
-
-        return TIFFStructure(
-            byteOrder: byteOrder,
-            ifd0: ifd0,
-            ifd1: ifd1,
-            exifIFD: exifIFD,
-            gpsIFD: gpsIFD
-        )
+        try TIFFParser.parse(data, magic: [0x0055])
     }
 }
