@@ -15,12 +15,22 @@ private let pngSignature = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
 ///   - 4 bytes: CRC32 checksum
 private struct PNGChunk {
     let type: String
-    var data: Data
+    let data: Data
+    /// The chunk's bytes as read (length, type, data, CRC); written back unchanged
+    var original: Data? = nil
 
     var isEXIF: Bool { type == "eXIf" }
 
+    /// XMP (iTXt "XML:com.adobe.xmp") or an ImageMagick-style "Raw profile type exif/xmp/iptc/APP1" text chunk
+    var isXMPOrRawProfile: Bool {
+        guard ["iTXt", "tEXt", "zTXt"].contains(type) else { return false }
+        let keyword = data.prefix(while: { $0 != 0 })
+        return keyword == Data("XML:com.adobe.xmp".utf8) || keyword.starts(with: Data("Raw profile type ".utf8))
+    }
+
     /// Serialize the chunk including length, type, data, and CRC
     func serialize() -> Data {
+        if let original { return original }
         var output = Data()
 
         // Length (4 bytes, big-endian)
@@ -71,7 +81,7 @@ public struct PNGContainer {
             throw EXIFError.invalidPNG("No eXIf chunk found")
         }
 
-        return try TIFFParser.parse(exifChunk.data)
+        return try TIFFParser.parse(Data(exifChunk.data))
     }
 
     // MARK: - Writing
@@ -83,10 +93,11 @@ public struct PNGContainer {
     public static func writeEXIF(_ structure: TIFFStructure, to pngData: Data) throws -> Data {
         var chunks = try parseChunks(pngData)
 
-        let tiffData = TIFFSerializer.serialize(structure)
+        let existing = chunks.first(where: { $0.isEXIF }).map { Data($0.data) }
+        let tiffData = try TIFFSerializer.serialize(structure, replacing: existing)
 
         if let exifIndex = chunks.firstIndex(where: { $0.isEXIF }) {
-            chunks[exifIndex].data = tiffData
+            chunks[exifIndex] = PNGChunk(type: "eXIf", data: tiffData)
         } else {
             // Insert before the first IDAT chunk
             let insertIndex = chunks.firstIndex(where: { $0.type == "IDAT" }) ?? chunks.endIndex
@@ -96,11 +107,16 @@ public struct PNGContainer {
         return assembleChunks(chunks)
     }
 
-    /// Remove all EXIF data from a PNG file.
+    /// Remove EXIF and XMP metadata (eXIf, XMP iTXt, "Raw profile type ..." text chunks) from a PNG file.
+    ///
+    /// A non-default Orientation is kept (in a minimal eXIf chunk), so the image doesn't display rotated.
     public static func stripEXIF(from pngData: Data) throws -> Data {
         var chunks = try parseChunks(pngData)
-        chunks.removeAll(where: { $0.isEXIF })
-        return assembleChunks(chunks)
+        let exif = chunks.first(where: { $0.isEXIF }).flatMap { try? TIFFParser.parse(Data($0.data)) }
+        chunks.removeAll(where: { $0.isEXIF || $0.isXMPOrRawProfile })
+        let stripped = assembleChunks(chunks)
+        guard let exif, let orientation = TIFFStructure.orientationOnly(of: exif) else { return stripped }
+        return try writeEXIF(orientation, to: stripped)
     }
 
     // MARK: - Chunk Parsing
@@ -133,13 +149,16 @@ public struct PNGContainer {
                 throw EXIFError.invalidPNG("Truncated chunk '\(type)'")
             }
 
-            let chunkData = Data(data[(data.startIndex + offset)..<(data.startIndex + offset + length)])
+            // Slices share the file's storage: image data isn't copied
+            let chunkData = data[(data.startIndex + offset)..<(data.startIndex + offset + length)]
             offset += length
 
-            // CRC (4 bytes — we skip validation on read, recalculate on write)
+            // CRC (4 bytes — not validated; unchanged chunks are written back as read)
             offset += 4
 
-            chunks.append(PNGChunk(type: type, data: chunkData))
+            let chunkStart = data.startIndex + offset - length - 12
+            chunks.append(PNGChunk(type: type, data: chunkData,
+                                   original: data[chunkStart..<data.startIndex + offset]))
 
             if type == "IEND" { break }
         }

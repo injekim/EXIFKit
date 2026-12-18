@@ -6,7 +6,7 @@ A pure Swift library for reading, writing, and stripping EXIF metadata from imag
 
 - **Read** EXIF metadata from 13 image formats
 - **Write** modified metadata back (GPS geotagging, camera info, timestamps, etc.)
-- **Strip** all EXIF metadata for privacy
+- **Strip** identifying metadata for privacy: GPS, owner, time and serial-number tags, XMP and IPTC, including those of embedded preview images (removed bytes are zeroed, not just unlinked); RAW files stay decodable
 - **Auto-detect** image format from file contents or extension
 - All 12 EXIF data types fully supported
 - MakerNote blobs preserved as raw bytes (pass-through, no decoding)
@@ -32,8 +32,8 @@ A pure Swift library for reading, writing, and stripping EXIF metadata from imag
 
 ## Requirements
 
-- Swift 5.9+
-- iOS 15+ / macOS 12+
+- Swift 6.0+ (Xcode 16+)
+- iOS 15+ / macOS 12+ (Linux works too)
 
 ## Installation
 
@@ -94,11 +94,11 @@ let newData = try EXIFKit.write(metadata, to: imageData)
 
 ```swift
 var metadata = try EXIFKit.read(from: imageData)
-metadata.setGPSCoordinates(
+try metadata.setGPSCoordinates(
     latitude: 48.8566,    // positive = North
     longitude: 2.3522,    // positive = East
     altitude: 35.0        // optional, meters
-)
+)                         // throws on NaN/infinite or out-of-range values
 let geotagged = try EXIFKit.write(metadata, to: imageData)
 ```
 
@@ -109,6 +109,21 @@ This works even on files with no existing GPS data — the GPS sub-IFD and IFD0 
 ```swift
 let cleanData = try EXIFKit.strip(from: imageData)
 ```
+
+What strip removes, per format. "Identifying tags" are GPS, Artist, Photographer, ImageEditor, Copyright, ImageDescription, UserComment, the Windows XP title/comment/author/keywords/subject, DateTime/DateTimeOriginal/DateTimeDigitized and their offsets and sub-seconds, HostComputer, CameraOwnerName, Body/Lens serial numbers, ImageUniqueID, DNG CameraSerialNumber, DNGPrivateData (DNG only: Sony ARWs use that tag number for SR2Private, which holds older bodies' white balance, and keep it), RawDataUniqueID, OriginalRawFileName and OriginalRawFileData, XMP, IPTC and Photoshop. In TIFF-based files they're removed from every IFD: IFD0, the IFD chain (pages, previews), SubIFDs and the EXIF/GPS IFDs any of them point to.
+
+| Format | Removed | Kept |
+|--------|---------|------|
+| JPEG | EXIF APP1, XMP APP1 (incl. extended XMP), APP13 (Photoshop/IPTC); the metadata of MPF images after the primary one (zeroed in place, as are segments after the MPF index, so its offsets stay valid) | ICC and other segments; a non-default Orientation, in a minimal EXIF block |
+| PNG | `eXIf`, XMP `iTXt`, `Raw profile type …` text chunks | other chunks byte for byte; a non-default Orientation |
+| TIFF/DNG/CR2/NEF/ARW/PEF/ORF/RW2/SRW | GPS IFDs, identifying tags; EXIF, XMP and IPTC of embedded preview JPEGs; the EXIF IFD too when it has no MakerNote | image tags; an EXIF IFD that holds a MakerNote, with the MakerNote (decoders read white balance and levels from it) |
+| CR3 | GPS (CMT4), identifying tags of CMT1/CMT2, the XMP packet, QuickTime creation/modification times, preview JPEG metadata | Make/Model, capture settings, the MakerNote (CMT3): LibRaw takes its colour data from them |
+| RAF | GPS, identifying tags, XMP/IPTC of the embedded JPEG; metadata of its MPF images | the embedded JPEG's EXIF IFD and MakerNote (LibRaw reads Fujifilm's colour data there) |
+| HEIF | Exif items (zeroed in place); XMP items of the main image (blanked to an empty packet) | everything else, including XMP of auxiliary images such as HDR gain maps (rendering data); orientation lives in `irot`/`imir` |
+
+Checked on 18 real RAW files (Apple, Canon, Fujifilm, Leica, Nikon, OM/Olympus, Panasonic, Pentax, Samsung, Sony), with the format auto-detected and given explicitly: LibRaw decodes each stripped file to the same raw data, white balance, levels and colour matrix as the original.
+
+**What strip does not remove from RAW files:** serial numbers, owner names and capture times inside MakerNotes (decoders need the MakerNote, which is opaque to EXIFKit); the RAF CFA directory, which on recent Fujifilm bodies repeats the artist, copyright, capture time and time zone, and body and lens serial numbers; and CR3's CTMD timed-metadata track (capture time, exposure). A plain TIFF whose EXIF IFD holds a MakerNote keeps it too. Convert to JPEG/PNG first if those matter.
 
 ### Reading Any Tag
 
@@ -165,9 +180,9 @@ The library is layered: container parsers find TIFF data within each format, the
 
 | Format | Strategy |
 |--------|----------|
-| JPEG | Full APP1 segment rebuild |
-| PNG | eXIf chunk replace or insert before IDAT |
-| TIFF/DNG/RAW | Append sub-IFDs + patch IFD0 pointers. Rebuilds IFD0 at end of file if new pointer tags needed. Image data offsets never touched. |
+| JPEG / PNG / HEIF | The existing EXIF block is rewritten in place, as for TIFF files below, so the MakerNote keeps its offset (Canon, Sony, Panasonic and others store offsets inside it relative to the TIFF header). A block from elsewhere, or a new one, is serialized from scratch. |
+| PNG | eXIf chunk replace or insert before IDAT; other chunks copied byte for byte |
+| TIFF/DNG/RAW | Unchanged values keep their bytes; IFD tables are rewritten in their original slot when they fit, else appended with pointers patched. Bytes no longer referenced are zeroed. Image data offsets never touched. |
 | CR3 | Full ISOBMFF box tree rebuild with recalculated sizes |
 | HEIF/HEIC | In-place replacement when data fits; append + iloc offset update otherwise |
 | RAF | Modify embedded JPEG preview, recalculate header offsets if size changes |
@@ -182,7 +197,7 @@ All issues discovered during development and initial audit have been resolved:
 
 3. **CR3 buildBox append** (CR3.swift) — Was using wrong `Data.append(_:count:)` overload. Fixed with `append(contentsOf:)`.
 
-4. **JPEG segment overflow** (JPEG.swift) — Was using `UInt16(segment.data.count + 2)` which traps on >64KB segments. Fixed with `UInt16(clamping:)`.
+4. **JPEG segment overflow** (JPEG.swift) — Was using `UInt16(segment.data.count + 2)` which traps on >64KB segments. Writes now throw when the EXIF block exceeds the 65533-byte APP1 limit.
 
 5. **TIFFFile pointer addition** (TIFFFile.swift) — Was throwing `tagNotFound` when adding GPS to a file with no existing GPS pointer in IFD0. Fixed with full IFD0 rebuild strategy.
 
@@ -202,14 +217,20 @@ All issues discovered during development and initial audit have been resolved:
 
 13. **ISOBMFF iinf children not parsed** (ISOBMFF.swift) — `iinf` was not listed as a container type, so its `infe` children were never parsed. HEIF write/strip couldn't locate the Exif item ID. Fixed by adding `iinf` to container types with a 6-byte skip (version/flags + entry_count).
 
+Later fixes, and the source-breaking change to `setGPSCoordinates` (it now `throws`), are in [CHANGELOG.md](CHANGELOG.md).
+
 ## Known Limitations
 
 - **No XMP or IPTC** — Only TIFF/IFD-based EXIF is parsed
 - **No ICC profile parsing** — Preserved as opaque data
 - **MakerNote is opaque** — Preserved as raw bytes, not decoded
 - **HEIF multi-image** — Only the primary image's EXIF is extracted
-- **HEIF strip after size-changing write** — If a write operation causes an append (new EXIF data is larger), stripping only zeros the current iloc-referenced copy; the stale original copy in mdat may remain. Stripping from unmodified files works correctly.
-- **Not yet tested against real camera files** — Passes synthetic round-trip tests for all 13 formats
+- **Adding EXIF where there was none** — HEIF needs an existing Exif item and CR3 existing CMT boxes; neither is created
+- **MakerNotes copied between files** — Writing a structure read from another file serializes a fresh block, so an offset-based MakerNote from that file won't stay valid
+- **JPEG MPF secondary images** — Images after the primary one (MPF) aren't read or written; strip zeroes their metadata
+- **RW2 EXIF IFD** — Panasonic stores the EXIF IFD (ISO, exposure) inside the embedded JpgFromRaw, which isn't read; IFD0 tags are
+- **RAW strip keeps MakerNotes** — see [Stripping EXIF](#stripping-exif)
+- **Edits reach the main EXIF only** — Removing GPS through `write` leaves the copy in an embedded preview JPEG (e.g. Apple ProRAW); `strip` clears previews too
 
 ## License
 

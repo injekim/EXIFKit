@@ -124,10 +124,14 @@ public struct IFDReader {
 
         var entries: [IFDEntry] = []
         entries.reserveCapacity(Int(entryCount))
+        // Out-of-line values may total at most the data size: entries pointing at the same bytes
+        // over and over would otherwise multiply memory use
+        var budget = data.count
 
         for _ in 0..<entryCount {
-            let entry = try readEntry(from: &reader, tiffData: data)
-            entries.append(entry)
+            if let entry = try readEntry(from: &reader, tiffData: data, budget: &budget) {
+                entries.append(entry)
+            }
         }
 
         let nextOffset = try reader.readUInt32()
@@ -135,40 +139,27 @@ public struct IFDReader {
         return IFD(entries: entries, nextIFDOffset: nextOffset)
     }
 
-    /// Read a single 12-byte IFD entry
+    /// Read a single 12-byte IFD entry.
+    ///
+    /// Returns nil for an entry whose value can't be read (unknown type, or value outside the data).
+    /// Such an entry carries no usable value, and keeping a stand-in would write a different tag back.
     private static func readEntry(
         from reader: inout ByteReader,
-        tiffData: Data
-    ) throws -> IFDEntry {
+        tiffData: Data,
+        budget: inout Int
+    ) throws -> IFDEntry? {
         let tagID = try reader.readUInt16()
         let typeRaw = try reader.readUInt16()
         let count = try reader.readUInt32()
 
         // Type 13 (IFD, TIFF Tech Note 1) is a LONG offset; some cameras use it for sub-IFD pointers.
         guard let dataType = EXIFDataType(rawValue: typeRaw == 13 ? EXIFDataType.long.rawValue : typeRaw) else {
-            // Unknown type — skip the 4-byte value/offset field
-            let rawBytes = try reader.readBytes(4)
-            return IFDEntry(
-                tagID: tagID,
-                dataType: .undefined,
-                count: count,
-                value: .undefined(rawBytes)
-            )
+            _ = try reader.readBytes(4)
+            return nil
         }
 
-        // Sanity check: cap total size to prevent OOM on corrupt count values.
-        // Legitimate EXIF values rarely exceed 64KB; MakerNotes can be ~1MB.
+        // No per-value cap: a value must lie within the data, and `budget` bounds the total
         let totalSize = Int(count) * dataType.unitSize
-        let maxValueSize = 10 * 1024 * 1024 // 10 MB
-        guard totalSize >= 0, totalSize <= maxValueSize else {
-            let rawBytes = try reader.readBytes(4)
-            return IFDEntry(
-                tagID: tagID,
-                dataType: .undefined,
-                count: 4,
-                value: .undefined(rawBytes)
-            )
-        }
 
         // If total value size ≤ 4 bytes, it's stored inline in the entry.
         // Otherwise, the 4 bytes are an offset to where the value lives.
@@ -177,15 +168,10 @@ public struct IFDReader {
             valueData = try reader.readBytes(4)
         } else {
             let valueOffset = try reader.readUInt32()
-            // Validate offset before following it
-            guard Int(valueOffset) + totalSize <= tiffData.count else {
-                return IFDEntry(
-                    tagID: tagID,
-                    dataType: .undefined,
-                    count: 0,
-                    value: .undefined(Data())
-                )
+            guard Int(valueOffset) + totalSize <= tiffData.count, totalSize <= budget else {
+                return nil
             }
+            budget -= totalSize
             valueData = try reader.reading(at: Int(valueOffset)) { r in
                 try r.readBytes(totalSize)
             }
@@ -215,9 +201,7 @@ public struct IFDReader {
             if count == 1 {
                 return .byte(try reader.readByte())
             } else {
-                var bytes: [UInt8] = []
-                for _ in 0..<count { bytes.append(try reader.readByte()) }
-                return .bytes(bytes)
+                return .bytes([UInt8](try reader.readBytes(Int(count))))
             }
 
         case .ascii:
@@ -347,26 +331,34 @@ public struct IFDWriter {
         // The overflow area starts after:
         //   2 bytes (entry count) + 12 bytes * entryCount + 4 bytes (next IFD offset)
         let overflowStart = baseOffset + 2 + UInt32(ifd.entries.count) * 12 + 4
-        let (table, overflow) = writeIFD(ifd, overflowOffset: overflowStart, byteOrder: byteOrder)
+        let (table, overflow, _) = writeIFD(ifd, overflowOffset: overflowStart, byteOrder: byteOrder)
         return table + overflow
     }
 
     /// Serialize the entry table and the overflow area separately, for callers that place them apart.
     ///
-    /// - Parameter existing: Values already present in the target data, by tag. An entry whose value
-    ///   is unchanged (and fits) points at those bytes instead of being copied into the overflow area.
+    /// - Parameter existing: Entries already present in the target data, by tag: their value, raw
+    ///   12-byte entry and out-of-line value bytes. An unchanged entry is copied as it was (its type,
+    ///   count and padding too, so a no-op write is byte-faithful), pointing at the bytes already there.
+    /// - Returns: The table, the overflow area, and the `existing` ranges still pointed at.
     static func writeIFD(
         _ ifd: IFD,
         overflowOffset: UInt32,
         byteOrder: ByteOrder,
-        existing: [UInt16: (value: TagValue, range: Range<Int>)] = [:]
-    ) -> (table: Data, overflow: Data) {
+        existing: [UInt16: (value: TagValue, entry: Data, range: Range<Int>?)] = [:]
+    ) -> (table: Data, overflow: Data, reused: [Range<Int>]) {
         var writer = ByteWriter(byteOrder: byteOrder)
         var overflowWriter = ByteWriter(byteOrder: byteOrder)
+        var reused: [Range<Int>] = []
 
         writer.writeUInt16(UInt16(ifd.entries.count))
 
         for entry in ifd.entries {
+            if let old = existing[entry.tagID], old.value == entry.value {
+                writer.writeBytes(old.entry)
+                if let range = old.range { reused.append(range) }
+                continue
+            }
             writer.writeUInt16(entry.tagID)
             writer.writeUInt16(entry.value.dataType.rawValue)
             writer.writeUInt32(entry.value.count)
@@ -379,9 +371,6 @@ public struct IFDWriter {
                 for _ in 0..<(4 - valueBytes.count) {
                     writer.writeByte(0)
                 }
-            } else if let old = existing[entry.tagID], old.value == entry.value, valueBytes.count <= old.range.count {
-                // Unchanged value: keep pointing at the bytes already there
-                writer.writeUInt32(UInt32(old.range.lowerBound))
             } else {
                 // Write offset to overflow area
                 writer.writeUInt32(overflowOffset + UInt32(overflowWriter.count))
@@ -392,7 +381,7 @@ public struct IFDWriter {
 
         writer.writeUInt32(ifd.nextIFDOffset)
 
-        return (writer.data, overflowWriter.data)
+        return (writer.data, overflowWriter.data, reused)
     }
 
     /// Serialize a TagValue to raw bytes

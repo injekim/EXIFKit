@@ -181,12 +181,19 @@ public enum EXIFKit {
     }
 
     /// Read EXIF metadata from a file URL.
+    ///
+    /// The format comes from the file's contents; the extension is only used when the contents
+    /// don't identify it, or to tell TIFF-based RAW formats apart.
     public static func read(from url: URL) throws -> TIFFStructure {
         let data = try Data(contentsOf: url)
-        if let ext = ImageFormat.detect(fromExtension: url.pathExtension) {
-            return try read(from: data, format: ext)
+        let fromExtension = ImageFormat.detect(fromExtension: url.pathExtension)
+        guard let detected = ImageFormat.detect(from: data) ?? fromExtension else {
+            throw EXIFError.unsupportedFormat("Unable to detect image format")
         }
-        return try read(from: data)
+        if detected.isTIFFBased, let fromExtension, fromExtension.isTIFFBased {
+            return try read(from: data, format: fromExtension)
+        }
+        return try read(from: data, format: detected)
     }
 
     // MARK: - Writing
@@ -243,27 +250,19 @@ public enum EXIFKit {
         case .heif:
             return try HEIFContainer.stripEXIF(from: data)
         case .tiff, .dng, .cr2, .nef, .arw, .pef, .orf, .rw2:
+            // Removed sub-IFDs and values are zeroed by the write, so they can't be recovered.
+            // RAW decoders may need the EXIF IFD's MakerNote (white balance, levels). Decided from the
+            // contents, not `format`: auto-detection reports NEF, ARW and PEF as .tiff.
             var structure = try read(from: data, format: format)
-            var data = data
-            for pointerTag in [Tag.exifIFDPointer, Tag.gpsIFDPointer] {
-                if let pointer = structure.ifd0.value(for: pointerTag)?.uint32Value {
-                    try? TIFFFileContainer.zeroIFD(in: &data, at: Int(pointer), byteOrder: structure.byteOrder)
-                }
-            }
-            structure.exifIFD = nil
-            structure.gpsIFD = nil
-            structure.ifd0.remove(tagID: Tag.exifIFDPointer)
-            structure.ifd0.remove(tagID: Tag.gpsIFDPointer)
-            return try write(structure, to: data, format: format)
+            structure.removeIdentifyingMetadata(keepingExifIFD: structure.exifIFD?.entry(for: Tag.makerNote) != nil)
+            var stripped = try write(structure, to: data, format: format)
+            TIFFFileContainer.scrubIdentifyingTags(in: &stripped, byteOrder: structure.byteOrder) // pages, SubIFDs
+            JPEGContainer.scrubEmbeddedMetadata(in: &stripped) // preview JPEGs carry their own EXIF/XMP
+            return stripped
         case .cr3:
             return try CR3Container.stripEXIF(from: data)
         case .raf:
-            var structure = try read(from: data, format: format)
-            structure.exifIFD = nil
-            structure.gpsIFD = nil
-            structure.ifd0.remove(tagID: Tag.exifIFDPointer)
-            structure.ifd0.remove(tagID: Tag.gpsIFDPointer)
-            return try write(structure, to: data, format: format)
+            return try RAFContainer.stripEXIF(from: data)
         }
     }
 
@@ -320,7 +319,8 @@ public enum EXIFKit {
         if let iso = structure.iso { lines.append("  ISO: \(iso)") }
         if let f = structure.fNumber { lines.append("  Aperture: f/\(String(format: "%.1f", f))") }
         if let exp = structure.exposureTime {
-            if exp < 1 { lines.append("  Shutter: 1/\(Int(1.0/exp))s") }
+            // Formatted, not converted to Int: a tiny exposure from file bytes would overflow Int
+            if exp > 0 && exp < 1 { lines.append("  Shutter: 1/\(String(format: "%.0f", 1.0/exp))s") }
             else { lines.append("  Shutter: \(String(format: "%.1f", exp))s") }
         }
         if let fl = structure.focalLength { lines.append("  Focal Length: \(String(format: "%.0f", fl))mm") }

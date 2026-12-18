@@ -139,8 +139,15 @@ public struct CR3Container {
                 continue
             }
             // A removed IFD becomes an empty TIFF: decoders (LibRaw) reject a CR3 with a zero-filled CMT box
-            let tiff = TIFFSerializer.serialize(TIFFStructure(byteOrder: structure.byteOrder, ifd0: ifd ?? IFD()))
+            let cmt = TIFFStructure(byteOrder: structure.byteOrder, ifd0: ifd ?? IFD())
+            var tiff = TIFFSerializer.serialize(cmt)
             let capacity = box.totalSize - 8
+            // Rewrite in place when that fits, so unchanged entries keep their bytes (a no-op write changes nothing)
+            if let original = try? TIFFParser.parse(box.data), original.byteOrder == cmt.byteOrder,
+               let inPlace = try? TIFFFileContainer.writeEXIFInternal(cmt, to: box.data, originalStructure: original, embedded: true),
+               inPlace.count <= capacity {
+                tiff = inPlace
+            }
             guard tiff.count <= capacity else {
                 throw EXIFError.invalidCR3("\(type) metadata grew to \(tiff.count) bytes; it must fit in the original \(capacity)")
             }
@@ -153,31 +160,42 @@ public struct CR3Container {
 
     // MARK: - Stripping
 
-    /// Strip EXIF from a CR3 file by replacing each CMT box's contents with an empty TIFF.
-    /// Zero-filling instead makes decoders (LibRaw) reject the whole file.
+    /// Strip a CR3 like the other RAW formats: GPS (CMT4) and the identifying tags of CMT1/CMT2 go,
+    /// the XMP packet is blanked and embedded preview JPEGs lose their metadata. Make/Model and the
+    /// MakerNote (CMT3) stay: LibRaw picks its colour data from them (emptying them changes the decode).
+    /// QuickTime creation times are zeroed.
+    /// shortcut: the CTMD timed-metadata track (capture time, exposure) is left; parse it if that matters.
     public static func stripEXIF(from data: Data) throws -> Data {
-        let boxes = try ISOBMFFParser.parse(data)
+        var structure = try readEXIF(from: data)
+        structure.removeIdentifyingMetadata(keepingExifIFD: true)
+        var result = try writeEXIF(structure, to: data)
 
-        var mutableData = data
-
-        // Replace each CMT box's payload with an empty TIFF (keeping its byte order), zero-padded in place
-        for cmtType in ["CMT1", "CMT2", "CMT3", "CMT4"] {
-            if let cmtBox = findBoxRecursive(cmtType, in: boxes) {
-                let payloadStart = cmtBox.fileOffset + 8
-                let payloadLength = cmtBox.totalSize - 8
-                let start = mutableData.startIndex + payloadStart
-                let end = start + payloadLength
-                if end <= mutableData.endIndex {
-                    let byteOrder: ByteOrder = cmtBox.data.first == 0x4D ? .bigEndian : .littleEndian
-                    var empty = TIFFSerializer.serialize(TIFFStructure(byteOrder: byteOrder))
-                    if empty.count > payloadLength { empty = Data() } // too small to hold a TIFF: zero it
-                    mutableData.replaceSubrange(start..<end, with: empty + Data(count: payloadLength - empty.count))
+        // XMP sits in a uuid box; overwrite its packet with an empty one of the same size
+        for box in try ISOBMFFParser.parse(result) where box.type == "uuid" && box.data.prefix(16) == xmpUUID {
+            let length = box.data.count - 16 // box.data is the payload, after the 8- or 16-byte header
+            let start = result.startIndex + box.fileOffset + box.totalSize - length
+            let packet = ISOBMFFParser.blankXMPPacket(length: max(0, length))
+            result.replaceSubrange(start..<start + packet.count, with: packet)
+        }
+        // QuickTime creation/modification times repeat the capture time (in UTC); they're fixed-size
+        func zeroTimes(in boxes: [ISOBMFFBox]) {
+            for box in boxes {
+                if ["mvhd", "tkhd", "mdhd"].contains(box.type), let version = box.data.first {
+                    let length = version == 1 ? 16 : 8 // both times, after version and flags
+                    let start = result.startIndex + box.fileOffset + box.totalSize - box.data.count + 4
+                    if box.data.count >= 4 + length { result.resetBytes(in: start..<start + length) }
                 }
+                zeroTimes(in: box.children)
             }
         }
-
-        return mutableData
+        zeroTimes(in: try ISOBMFFParser.parse(result))
+        JPEGContainer.scrubEmbeddedMetadata(in: &result)
+        return result
     }
+
+    /// The uuid of an XMP box in ISOBMFF files: be7acfcb-97a9-42e8-9c71-999491e3afac
+    static let xmpUUID = Data([0xBE, 0x7A, 0xCF, 0xCB, 0x97, 0xA9, 0x42, 0xE8,
+                               0x9C, 0x71, 0x99, 0x94, 0x91, 0xE3, 0xAF, 0xAC])
 
     // MARK: - Helpers
 

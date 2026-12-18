@@ -147,9 +147,9 @@ final class EXIFKitTests: XCTestCase {
 
     // MARK: - GPS helpers
 
-    func testGPSCoordinateRoundTrip() {
+    func testGPSCoordinateRoundTrip() throws {
         var structure = TIFFStructure(byteOrder: .bigEndian)
-        structure.setGPSCoordinates(latitude: 51.5074, longitude: -0.1278, altitude: 11.0)
+        try structure.setGPSCoordinates(latitude: 51.5074, longitude: -0.1278, altitude: 11.0)
 
         XCTAssertNotNil(structure.latitude)
         XCTAssertNotNil(structure.longitude)
@@ -158,15 +158,15 @@ final class EXIFKitTests: XCTestCase {
         XCTAssertEqual(structure.altitude!, 11.0, accuracy: 0.01)
     }
 
-    func testGPSNegativeAltitude() {
+    func testGPSNegativeAltitude() throws {
         var structure = TIFFStructure(byteOrder: .bigEndian)
-        structure.setGPSCoordinates(latitude: 31.5, longitude: 35.5, altitude: -400.0)
+        try structure.setGPSCoordinates(latitude: 31.5, longitude: 35.5, altitude: -400.0)
         XCTAssertEqual(structure.altitude!, -400.0, accuracy: 0.1)
     }
 
-    func testGPSSouthernHemisphere() {
+    func testGPSSouthernHemisphere() throws {
         var structure = TIFFStructure(byteOrder: .littleEndian)
-        structure.setGPSCoordinates(latitude: -33.8688, longitude: 151.2093)
+        try structure.setGPSCoordinates(latitude: -33.8688, longitude: 151.2093)
         XCTAssertEqual(structure.latitude!, -33.8688, accuracy: 0.001)
         XCTAssertEqual(structure.longitude!, 151.2093, accuracy: 0.001)
     }
@@ -266,7 +266,7 @@ final class EXIFKitTests: XCTestCase {
         structure.exifIFD!.set(tagID: Tag.fNumber, value: .rational(URational(numerator: 18, denominator: 10)))
         structure.exifIFD!.set(tagID: Tag.lensModel, value: .ascii("iPhone 15 Pro back triple camera 6.765mm f/1.78"))
 
-        structure.setGPSCoordinates(latitude: 37.7749, longitude: -122.4194)
+        try structure.setGPSCoordinates(latitude: 37.7749, longitude: -122.4194)
 
         let tiffData = TIFFSerializer.serialize(structure)
         let parsed = try TIFFParser.parse(tiffData)
@@ -424,13 +424,13 @@ final class EXIFKitTests: XCTestCase {
 
     // MARK: - Dump
 
-    func testDumpOutput() {
+    func testDumpOutput() throws {
         var structure = TIFFStructure(byteOrder: .littleEndian)
         structure.ifd0.set(tagID: Tag.make, value: .ascii("Apple"))
         structure.ifd0.set(tagID: Tag.model, value: .ascii("iPhone"))
         structure.exifIFD = IFD()
         structure.exifIFD!.set(tagID: Tag.isoSpeedRatings, value: .short(800))
-        structure.setGPSCoordinates(latitude: 37.0, longitude: -122.0)
+        try structure.setGPSCoordinates(latitude: 37.0, longitude: -122.0)
 
         let dump = EXIFKit.dump(structure)
         XCTAssertTrue(dump.contains("Apple"))
@@ -487,7 +487,7 @@ final class EXIFKitTests: XCTestCase {
 
         var structure = TIFFStructure(byteOrder: .littleEndian)
         structure.ifd0.set(tagID: Tag.make, value: .ascii("Camera"))
-        structure.setGPSCoordinates(latitude: 51.5074, longitude: -0.1278, altitude: 30.0)
+        try structure.setGPSCoordinates(latitude: 51.5074, longitude: -0.1278, altitude: 30.0)
 
         let withGPS = try EXIFKit.write(structure, to: jpeg)
         let parsed = try EXIFKit.read(from: withGPS)
@@ -497,7 +497,7 @@ final class EXIFKitTests: XCTestCase {
 
         // Modify GPS
         var modified = parsed
-        modified.setGPSCoordinates(latitude: 48.8566, longitude: 2.3522)
+        try modified.setGPSCoordinates(latitude: 48.8566, longitude: 2.3522)
         modified.ifd0.set(tagID: Tag.software, value: .ascii("EXIFKit"))
 
         let rewritten = try EXIFKit.write(modified, to: withGPS)
@@ -539,7 +539,7 @@ final class EXIFKitTests: XCTestCase {
 
         // Add GPS
         var modified = parsed
-        modified.setGPSCoordinates(latitude: 35.6762, longitude: 139.6503)
+        try modified.setGPSCoordinates(latitude: 35.6762, longitude: 139.6503)
         let written = try EXIFKit.write(modified, to: tiff)
         let reparsed = try EXIFKit.read(from: written, format: .tiff)
 
@@ -671,7 +671,7 @@ final class EXIFKitTests: XCTestCase {
         s.ifd0.set(tagID: Tag.make, value: .ascii("TestCam"))
         s.exifIFD = IFD()
         s.exifIFD!.set(tagID: Tag.isoSpeedRatings, value: .short(100))
-        s.setGPSCoordinates(latitude: 37.0, longitude: -122.0)
+        try s.setGPSCoordinates(latitude: 37.0, longitude: -122.0)
 
         let withExif = try PNGContainer.writeEXIF(s, to: png)
         let parsed = try PNGContainer.readEXIF(from: withExif)
@@ -681,7 +681,7 @@ final class EXIFKitTests: XCTestCase {
 
         // Modify
         var modified = parsed
-        modified.setGPSCoordinates(latitude: 48.0, longitude: 2.0)
+        try modified.setGPSCoordinates(latitude: 48.0, longitude: 2.0)
         let rewritten = try PNGContainer.writeEXIF(modified, to: withExif)
         let reparsed = try PNGContainer.readEXIF(from: rewritten)
         XCTAssertEqual(reparsed.make, "TestCam")
@@ -894,7 +894,7 @@ final class EXIFKitTests: XCTestCase {
         let tiff = TIFFSerializer.serialize(structure) + [0x00] // odd length, like trailing image data
 
         var modified = try EXIFKit.read(from: tiff, format: .tiff)
-        modified.setGPSCoordinates(latitude: 1, longitude: 2)
+        try modified.setGPSCoordinates(latitude: 1, longitude: 2)
         let written = try EXIFKit.write(modified, to: tiff, format: .tiff)
 
         var reader = ByteReader(data: written, byteOrder: .littleEndian)
@@ -931,7 +931,7 @@ final class EXIFKitTests: XCTestCase {
     func testTIFFStripErasesOldGPSBytes() throws {
         var structure = TIFFStructure(byteOrder: .littleEndian)
         structure.ifd0.set(tagID: Tag.make, value: .ascii("Nikon"))
-        structure.setGPSCoordinates(latitude: 35.6762, longitude: 139.6503)
+        try structure.setGPSCoordinates(latitude: 35.6762, longitude: 139.6503)
         structure.gpsIFD!.set(tagID: Tag.gpsMapDatum, value: .ascii("SECRET-DATUM"))
         let tiff = TIFFSerializer.serialize(structure)
         XCTAssertNotNil(tiff.range(of: Data("SECRET-DATUM".utf8)))
@@ -1031,13 +1031,13 @@ final class EXIFKitTests: XCTestCase {
     }
 
     /// Minimal CR3: ftyp("crx ") + moov{uuid(Canon){CMT1, CMT2}} + mdat
-    private func buildMinimalCR3(ifd0: IFD, exif: IFD) -> Data {
+    private func buildMinimalCR3(ifd0: IFD, exif: IFD, moovExtra: Data = Data()) -> Data {
         func cmt(_ type: String, _ ifd: IFD) -> Data {
             box(type, TIFFSerializer.serialize(TIFFStructure(byteOrder: .littleEndian, ifd0: ifd)))
         }
         let uuid = box("uuid", CR3Container.canonUUID + cmt("CMT1", ifd0) + cmt("CMT2", exif))
         return box("ftyp", Data("crx ".utf8) + Data(count: 4) + Data("crx isom".utf8))
-            + box("moov", uuid) + box("mdat", Data("RAWDATA".utf8))
+            + box("moov", uuid + moovExtra) + box("mdat", Data("RAWDATA".utf8))
     }
 
     func testCR3WriteNeverMovesMdat() throws {
@@ -1065,12 +1065,657 @@ final class EXIFKitTests: XCTestCase {
 
         // No CMT4 box to hold GPS: must not be silently dropped
         structure = try EXIFKit.read(from: cr3)
-        structure.setGPSCoordinates(latitude: 1, longitude: 2)
+        try structure.setGPSCoordinates(latitude: 1, longitude: 2)
         XCTAssertThrowsError(try EXIFKit.write(structure, to: cr3))
 
-        // Strip leaves valid empty TIFFs (decoders reject zero-filled CMT boxes) and moves nothing
+        // Strip removes identifying tags but keeps what LibRaw needs (Make/Model), and moves nothing
+        structure = try EXIFKit.read(from: cr3)
+        structure.ifd0.set(tagID: Tag.artist, value: .ascii("Jane"))
+        exif.set(tagID: Tag.dateTimeOriginal, value: .ascii("2024:01:01 00:00:00"))
+        let cr3WithOwner = buildMinimalCR3(ifd0: structure.ifd0, exif: exif)
+        let stripped = try EXIFKit.strip(from: cr3WithOwner)
+        XCTAssertEqual(stripped.count, cr3WithOwner.count)
+        let strippedStructure = try EXIFKit.read(from: stripped)
+        XCTAssertEqual(strippedStructure.model, "Canon EOS R5")
+        XCTAssertEqual(strippedStructure.iso, 100)
+        XCTAssertNil(strippedStructure.ifd0.entry(for: Tag.artist))
+        XCTAssertNil(strippedStructure.exifIFD?.entry(for: Tag.dateTimeOriginal))
+    }
+
+    // MARK: - Regression: review fixes
+
+    /// Offset of the MakerNote's bytes within an EXIF block
+    private func makerNoteOffset(in tiff: Data) throws -> Int {
+        let s = try TIFFParser.parse(tiff)
+        let exifOffset = try XCTUnwrap(s.ifd0.value(for: Tag.exifIFDPointer)?.uint32Value)
+        let layout = try IFDLayout(in: tiff, at: Int(exifOffset), byteOrder: s.byteOrder)
+        return try XCTUnwrap(layout.values[Tag.makerNote]).lowerBound
+    }
+
+    private func buildMinimalPNG() -> Data {
+        let ihdr = Data([0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0])
+        let idat = Data([0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x00, 0x03, 0x00, 0x01])
+        return Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) + buildPNGChunk(type: "IHDR", data: ihdr)
+            + buildPNGChunk(type: "IDAT", data: idat) + buildPNGChunk(type: "IEND", data: Data())
+    }
+
+    private func jpegSegment(_ marker: UInt8, _ payload: Data) -> Data {
+        let length = payload.count + 2
+        return Data([0xFF, marker, UInt8(length >> 8), UInt8(length & 0xFF)]) + payload
+    }
+
+    /// Canon, Sony, Panasonic... MakerNotes hold offsets relative to the TIFF header, so a rewrite
+    /// must leave the MakerNote where it was.
+    func testContainerRewritesKeepMakerNoteOffset() throws {
+        var structure = TIFFStructure(byteOrder: .littleEndian)
+        structure.ifd0.set(tagID: Tag.make, value: .ascii("Canon"))
+        structure.exifIFD = IFD()
+        structure.exifIFD!.set(tagID: Tag.isoSpeedRatings, value: .short(100))
+        structure.exifIFD!.set(tagID: Tag.makerNote, value: .undefined(Data((0..<64).map { UInt8($0) })))
+        let tiff = TIFFSerializer.serialize(structure)
+        let offset = try makerNoteOffset(in: tiff)
+
+        let containers: [(name: String, file: Data)] = [
+            ("JPEG", buildJPEG(exif: tiff)),
+            ("PNG", try PNGContainer.writeEXIF(structure, to: buildMinimalPNG())),
+            ("HEIF", buildMinimalHEIF(item: exifItem(tiff))),
+        ]
+        for (name, file) in containers {
+            var read = try EXIFKit.read(from: file)
+            // Grow IFD0 and add GPS: everything before the MakerNote changes size in a rebuild
+            read.ifd0.set(tagID: Tag.software, value: .ascii(String(repeating: "s", count: 100)))
+            read.ifd0.set(tagID: Tag.artist, value: .ascii("Someone"))
+            try read.setGPSCoordinates(latitude: 35.0, longitude: 139.0)
+            let reread = try EXIFKit.read(from: EXIFKit.write(read, to: file))
+
+            XCTAssertEqual(try makerNoteOffset(in: XCTUnwrap(reread.sourceTIFFData)), offset, name)
+            XCTAssertEqual(reread.exifIFD?.value(for: Tag.makerNote), structure.exifIFD?.value(for: Tag.makerNote), name)
+            XCTAssertEqual(reread.software?.count, 100, name)
+            XCTAssertEqual(reread.latitude ?? 0, 35.0, accuracy: 0.0001, name)
+        }
+    }
+
+    func testDumpSurvivesZeroExposureTime() {
+        for exposure in [URational(numerator: 0, denominator: 1), URational(numerator: 0, denominator: 0)] {
+            var structure = TIFFStructure(byteOrder: .littleEndian)
+            structure.exifIFD = IFD()
+            structure.exifIFD!.set(tagID: Tag.exposureTime, value: .rational(exposure))
+            XCTAssertFalse(EXIFKit.dump(structure).contains("Shutter: 1/"))
+        }
+        // A tiny exposure stored as a double made 1/exp overflow Int
+        var structure = TIFFStructure(byteOrder: .littleEndian)
+        structure.exifIFD = IFD()
+        structure.exifIFD!.set(tagID: Tag.exposureTime, value: .double(1e-300))
+        XCTAssertTrue(EXIFKit.dump(structure).contains("Shutter: 1/"))
+    }
+
+    func testSetGPSRejectsInvalidCoordinates() {
+        var structure = TIFFStructure(byteOrder: .littleEndian)
+        for (lat, lon, alt) in [(Double.nan, 0.0, nil), (0, .infinity, nil), (90.5, 0, nil),
+                                (0, -180.5, nil), (0, 0, Double.nan), (0, 0, 1e10)] as [(Double, Double, Double?)] {
+            XCTAssertThrowsError(try structure.setGPSCoordinates(latitude: lat, longitude: lon, altitude: alt))
+        }
+        XCTAssertNil(structure.gpsIFD)
+    }
+
+    func testGPSSecondsNeverRoundUpToSixty() throws {
+        var structure = TIFFStructure(byteOrder: .littleEndian)
+        try structure.setGPSCoordinates(latitude: 10.999999999, longitude: -180)
+        guard case .rationals(let lat) = structure.gpsIFD?.value(for: Tag.gpsLatitude) else { return XCTFail() }
+        XCTAssertEqual(lat.map(\.doubleValue), [11, 0, 0])
+        XCTAssertEqual(structure.longitude ?? 0, -180, accuracy: 1e-9)
+    }
+
+    func testHEIFGrowingWriteZeroesOldItem() throws {
+        var structure = TIFFStructure(byteOrder: .bigEndian)
+        structure.ifd0.set(tagID: Tag.imageDescription, value: .ascii("old-secret-description"))
+        let heif = buildMinimalHEIF(item: exifItem(TIFFSerializer.serialize(structure)))
+
+        var read = try EXIFKit.read(from: heif)
+        read.ifd0.set(tagID: Tag.imageDescription, value: .ascii(String(repeating: "n", count: 200)))
+        let written = try EXIFKit.write(read, to: heif)
+
+        XCTAssertGreaterThan(written.count, heif.count) // appended
+        XCTAssertNil(written.range(of: Data("old-secret-description".utf8)))
+        XCTAssertEqual(try EXIFKit.read(from: written).imageDescription?.count, 200)
+    }
+
+    func testRewritesLeaveNoStaleValues() throws {
+        var structure = TIFFStructure(byteOrder: .littleEndian)
+        structure.ifd0.set(tagID: Tag.make, value: .ascii("Nikon"))
+        structure.ifd0.set(tagID: Tag.imageDescription, value: .ascii("old-secret-description"))
+        try structure.setGPSCoordinates(latitude: 12.3456, longitude: 65.4321)
+        let tiff = TIFFSerializer.serialize(structure)
+        let oldLatitude = IFDWriter.serializeValue(try XCTUnwrap(structure.gpsIFD?.value(for: Tag.gpsLatitude)), byteOrder: .littleEndian)
+
+        for file in [tiff, buildJPEG(exif: tiff)] {
+            // Change one value, drop GPS entirely
+            var read = try EXIFKit.read(from: file)
+            read.ifd0.set(tagID: Tag.imageDescription, value: .ascii("new"))
+            read.gpsIFD = nil
+            read.ifd0.remove(tagID: Tag.gpsIFDPointer)
+            let written = try EXIFKit.write(read, to: file)
+
+            XCTAssertNil(written.range(of: Data("old-secret-description".utf8)))
+            XCTAssertNil(written.range(of: oldLatitude))
+            let reread = try EXIFKit.read(from: written)
+            XCTAssertNil(reread.gpsIFD)
+            XCTAssertEqual(reread.imageDescription, "new")
+            XCTAssertEqual(reread.make, "Nikon")
+        }
+    }
+
+    func testJPEGStripRemovesXMPAndIPTCButKeepsOrientation() throws {
+        var structure = TIFFStructure(byteOrder: .littleEndian)
+        structure.ifd0.set(tagID: Tag.make, value: .ascii("Apple"))
+        structure.ifd0.set(tagID: Tag.orientation, value: .short(6))
+        try structure.setGPSCoordinates(latitude: 1, longitude: 2)
+        let xmp = jpegSegment(0xE1, Data("http://ns.adobe.com/xap/1.0/\0<x:xmpmeta>secret-xmp</x:xmpmeta>".utf8))
+        let iptc = jpegSegment(0xED, Data("Photoshop 3.0\0secret-iptc".utf8))
+        let icc = jpegSegment(0xE2, Data("ICC_PROFILE\0keep-me".utf8))
+        let jpeg = try EXIFKit.write(structure, to: Data([0xFF, 0xD8]) + xmp + iptc + icc + buildMinimalJPEG().dropFirst(2))
+
+        let stripped = try EXIFKit.strip(from: jpeg)
+        for secret in ["secret-xmp", "secret-iptc", "Apple"] {
+            XCTAssertNil(stripped.range(of: Data(secret.utf8)), secret)
+        }
+        XCTAssertNotNil(stripped.range(of: Data("keep-me".utf8)))
+        let kept = try EXIFKit.read(from: stripped)
+        XCTAssertEqual(kept.orientation, 6)
+        XCTAssertEqual(kept.ifd0.entries.count, 1)
+        XCTAssertNil(kept.gpsIFD)
+
+        // Default orientation: nothing left to keep
+        structure.ifd0.set(tagID: Tag.orientation, value: .short(1))
+        XCTAssertThrowsError(try EXIFKit.read(from: EXIFKit.strip(from: EXIFKit.write(structure, to: buildMinimalJPEG()))))
+    }
+
+    func testPNGStripRemovesXMPAndKeepsOtherChunksByteForByte() throws {
+        let png = buildMinimalPNG()
+        let xmp = buildPNGChunk(type: "iTXt", data: Data("XML:com.adobe.xmp\0\0\0\0\0secret-xmp".utf8))
+        let profile = buildPNGChunk(type: "zTXt", data: Data("Raw profile type exif\0\0secret-profile".utf8))
+        // A chunk with a wrong CRC is still passed through untouched
+        var comment = buildPNGChunk(type: "tEXt", data: Data("Comment\0keep-me".utf8))
+        comment[comment.count - 1] ^= 0xFF
+        let ihdrEnd = 8 + 25
+        var withChunks = png.prefix(ihdrEnd) + xmp + profile + comment + png.dropFirst(ihdrEnd)
+        var structure = TIFFStructure(byteOrder: .bigEndian)
+        structure.ifd0.set(tagID: Tag.orientation, value: .short(3))
+        withChunks = try EXIFKit.write(structure, to: withChunks)
+
+        let stripped = try EXIFKit.strip(from: withChunks)
+        XCTAssertNil(stripped.range(of: Data("secret-xmp".utf8)))
+        XCTAssertNil(stripped.range(of: Data("secret-profile".utf8)))
+        XCTAssertNotNil(stripped.range(of: comment))
+        XCTAssertNotNil(stripped.range(of: png.dropFirst(ihdrEnd))) // IDAT + IEND unchanged
+        XCTAssertEqual(try EXIFKit.read(from: stripped).orientation, 3)
+    }
+
+    func testHEIFStripZeroesXMPItem() throws {
+        var structure = TIFFStructure(byteOrder: .bigEndian)
+        structure.ifd0.set(tagID: Tag.make, value: .ascii("Apple"))
+        let heif = buildMinimalHEIF(item: exifItem(TIFFSerializer.serialize(structure)))
+        let meta = try XCTUnwrap(ISOBMFFParser.parse(heif).first(where: { $0.type == "meta" }))
+        // Re-declare item 1 as an XMP mime item: strip must zero it like the Exif item
+        let infe = box("infe", Data([2, 0, 0, 0, 0, 1, 0, 0]) + Data("mime".utf8) + [0]
+                       + Data("application/rdf+xml".utf8) + [0])
+        let xmpMeta = ISOBMFFBox(type: "meta", data: Data(), children: [
+            ISOBMFFBox(type: "iinf", data: Data(), children: [
+                ISOBMFFBox(type: "infe", data: infe.dropFirst(8), children: [], fileOffset: 0, totalSize: infe.count)
+            ], fileOffset: 0, totalSize: 0),
+        ], fileOffset: 0, totalSize: 0)
+        XCTAssertEqual(ISOBMFFParser.itemInfos(in: xmpMeta).first?.contentType, "application/rdf+xml")
+        XCTAssertEqual(ISOBMFFParser.findExifItemID(in: meta), 1)
+
+        let stripped = try EXIFKit.strip(from: heif)
+        XCTAssertNil(stripped.range(of: Data("Apple".utf8)))
+        XCTAssertEqual(stripped.count, heif.count)
+    }
+
+    func testURLReadPrefersContentsOverExtension() throws {
+        var structure = TIFFStructure(byteOrder: .bigEndian)
+        structure.ifd0.set(tagID: Tag.make, value: .ascii("Samsung"))
+        let heif = buildMinimalHEIF(item: exifItem(TIFFSerializer.serialize(structure)))
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("exifkit-\(UUID().uuidString).jpg")
+        try heif.write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        XCTAssertEqual(try EXIFKit.read(from: url).make, "Samsung")
+    }
+
+    func testORFAndRW2ReadThumbnails() throws {
+        let thumbnail = Data([0xFF, 0xD8]) + Data(repeating: 0x33, count: 40) + Data([0xFF, 0xD9])
+        for magic in [Data([0x52, 0x4F]), Data([0x55, 0x00])] { // "IIRO" (ORF), "IIU\0" (RW2)
+            var raw = buildCameraTIFF(thumbnail: thumbnail)
+            raw.replaceSubrange(2..<4, with: magic)
+            let structure = try EXIFKit.read(from: raw)
+            XCTAssertEqual(structure.make, "Canon")
+            XCTAssertEqual(structure.thumbnailData, thumbnail)
+        }
+    }
+
+    func testUnreadableEntriesAreDropped() throws {
+        var writer = ByteWriter(byteOrder: .littleEndian)
+        writer.writeBytes([0x49, 0x49]); writer.writeUInt16(42); writer.writeUInt32(8)
+        writer.writeUInt16(3)
+        // Unknown type 99
+        writer.writeUInt16(0x9999); writer.writeUInt16(99); writer.writeUInt32(1); writer.writeUInt32(0)
+        // Value offset past the end
+        writer.writeUInt16(Tag.imageDescription); writer.writeUInt16(2); writer.writeUInt32(20); writer.writeUInt32(0xFFFF)
+        // Valid
+        writer.writeUInt16(Tag.orientation); writer.writeUInt16(3); writer.writeUInt32(1); writer.writeUInt32(6)
+        writer.writeUInt32(0)
+
+        let structure = try TIFFParser.parse(writer.data)
+        XCTAssertEqual(structure.ifd0.entries.map(\.tagID), [Tag.orientation])
+        XCTAssertEqual(structure.orientation, 6)
+    }
+
+    func testLargeValuesAreRead() throws {
+        // The old 10 MB cap turned big (but present) values into junk 4-byte entries
+        var structure = TIFFStructure(byteOrder: .littleEndian)
+        structure.ifd0.set(tagID: 0xC634, value: .bytes([UInt8](repeating: 7, count: 11 * 1024 * 1024)))
+        let parsed = try TIFFParser.parse(TIFFSerializer.serialize(structure))
+        XCTAssertEqual(parsed.ifd0.value(for: 0xC634)?.rawData?.count, 11 * 1024 * 1024)
+    }
+
+    func testJPEGRemovingIFD1ZeroesThumbnail() throws {
+        let thumbnail = Data([0xFF, 0xD8]) + Data("thumbnail-pixels".utf8) + Data([0xFF, 0xD9])
+        let jpeg = buildJPEG(exif: buildCameraTIFF(thumbnail: thumbnail))
+        var structure = try EXIFKit.read(from: jpeg)
+        structure.ifd1 = nil
+        let written = try EXIFKit.write(structure, to: jpeg)
+
+        XCTAssertNil(written.range(of: Data("thumbnail-pixels".utf8)))
+        let reread = try EXIFKit.read(from: written)
+        XCTAssertNil(reread.ifd1)
+        XCTAssertEqual(reread.make, "Canon")
+        XCTAssertEqual(reread.iso, 100)
+    }
+
+    func testJPEGStripScrubsMPFImages() throws {
+        func tiff(_ artist: String) -> Data {
+            var structure = TIFFStructure(byteOrder: .littleEndian)
+            structure.ifd0.set(tagID: Tag.artist, value: .ascii(artist))
+            return TIFFSerializer.serialize(structure)
+        }
+        // A second image after the primary's EOI, as MPF (gain maps, depth, previews) stores it
+        let secondary = buildJPEG(exif: tiff("secondary-owner"))
+        let jpeg = buildJPEG(exif: tiff("primary-owner")) + secondary
+        let stripped = try EXIFKit.strip(from: jpeg)
+
+        XCTAssertNil(stripped.range(of: Data("primary-owner".utf8)))
+        XCTAssertNil(stripped.range(of: Data("secondary-owner".utf8)))
+        XCTAssertEqual(stripped.suffix(secondary.count).count, secondary.count)
+        // Its EXIF APP1 became a COM segment of the same length: nothing moved
+        let tail = stripped.suffix(secondary.count)
+        XCTAssertEqual(Array(tail.prefix(6)), [0xFF, 0xD8, 0xFF, 0xFE] + Array(secondary.prefix(6).suffix(2)))
+        XCTAssertEqual(stripped.suffix(secondary.count).suffix(2), Data([0xFF, 0xD9]))
+    }
+
+    func testScrubberSurvivesInvalidSegmentLengths() {
+        for bytes: [UInt8] in [[0xFF, 0xE1, 0x00, 0x00, 0x45], [0xFF, 0xE1, 0x00, 0x01], [0xFF, 0xED, 0xFF, 0xFF]] {
+            var data = Data(bytes)
+            JPEGContainer.scrubEmbeddedMetadata(in: &data)
+            XCTAssertEqual(data, Data(bytes))
+        }
+    }
+
+    /// A RAW-like TIFF: IFD0 owner tags, an EXIF IFD with a MakerNote, GPS, and a preview JPEG with its own EXIF
+    private func buildRAWLikeTIFF() throws -> Data {
+        var preview = TIFFStructure(byteOrder: .littleEndian)
+        preview.ifd0.set(tagID: Tag.artist, value: .ascii("preview-owner"))
+        var structure = TIFFStructure(byteOrder: .littleEndian)
+        structure.ifd0.set(tagID: Tag.make, value: .ascii("NIKON CORPORATION"))
+        structure.ifd0.set(tagID: Tag.artist, value: .ascii("raw-owner"))
+        structure.ifd0.set(tagID: 0xC62F, value: .ascii("SERIAL123")) // CameraSerialNumber
+        structure.ifd0.set(tagID: 0xC000, value: .undefined(buildJPEG(exif: TIFFSerializer.serialize(preview))))
+        structure.exifIFD = IFD()
+        structure.exifIFD!.set(tagID: Tag.makerNote, value: .undefined(Data("Nikon\0white-balance".utf8)))
+        structure.exifIFD!.set(tagID: Tag.isoSpeedRatings, value: .short(400))
+        structure.exifIFD!.set(tagID: Tag.dateTimeOriginal, value: .ascii("2024:01:01 12:00:00"))
+        try structure.setGPSCoordinates(latitude: 51.5, longitude: -0.1)
+        return TIFFSerializer.serialize(structure)
+    }
+
+    func testRAWStripKeepsDecoderDataAndScrubsPreviews() throws {
+        let raw = try buildRAWLikeTIFF()
+        let stripped = try EXIFKit.strip(from: raw, format: .nef)
+        let structure = try EXIFKit.read(from: stripped, format: .nef)
+
+        XCTAssertEqual(stripped.count, raw.count)
+        XCTAssertEqual(structure.make, "NIKON CORPORATION")
+        XCTAssertEqual(structure.iso, 400)
+        XCTAssertNotNil(structure.exifIFD?.entry(for: Tag.makerNote))
+        XCTAssertNil(structure.gpsIFD)
+        XCTAssertNil(structure.ifd0.entry(for: Tag.gpsIFDPointer))
+        XCTAssertNil(structure.exifIFD?.entry(for: Tag.dateTimeOriginal))
+        for text in ["raw-owner", "SERIAL123", "preview-owner", "2024:01:01"] {
+            XCTAssertNil(stripped.range(of: Data(text.utf8)), text)
+        }
+
+        // Auto-detection reports NEF, ARW and PEF as .tiff: the MakerNote must survive that too
+        let auto = try EXIFKit.read(from: EXIFKit.strip(from: raw))
+        XCTAssertNotNil(auto.exifIFD?.entry(for: Tag.makerNote))
+        XCTAssertNil(auto.exifIFD?.entry(for: Tag.dateTimeOriginal))
+
+        // Without a MakerNote nothing needs the EXIF IFD, so it goes
+        var plain = try EXIFKit.read(from: raw, format: .tiff)
+        plain.exifIFD?.remove(tagID: Tag.makerNote)
+        let plainTIFF = try EXIFKit.write(plain, to: raw, format: .tiff)
+        let stripped2 = try EXIFKit.read(from: EXIFKit.strip(from: plainTIFF, format: .tiff), format: .tiff)
+        XCTAssertNil(stripped2.exifIFD)
+        XCTAssertEqual(stripped2.make, "NIKON CORPORATION")
+    }
+
+    func testRemoveIdentifyingMetadataKeepsCaptureSettings() throws {
+        var structure = TIFFStructure(byteOrder: .littleEndian)
+        structure.ifd0.set(tagID: Tag.copyright, value: .ascii("me"))
+        structure.ifd0.set(tagID: Tag.orientation, value: .short(6))
+        structure.ifd1 = IFD()
+        structure.ifd1!.set(tagID: Tag.artist, value: .ascii("me"))
+        structure.exifIFD = IFD()
+        structure.exifIFD!.set(tagID: Tag.isoSpeedRatings, value: .short(200))
+        structure.exifIFD!.set(tagID: 0xA431, value: .ascii("BODY-SERIAL"))
+        structure.exifIFD!.set(tagID: 0xA437, value: .ascii("Photographer"))
+        structure.ifd0.set(tagID: 0x9C9D, value: .bytes(Array("A\0".utf8))) // XPAuthor
+        structure.ifd0.set(tagID: 0xC68C, value: .undefined(Data("original raw".utf8)))
+        try structure.setGPSCoordinates(latitude: 1, longitude: 2)
+
+        structure.removeIdentifyingMetadata(keepingExifIFD: true)
+        XCTAssertNil(structure.gpsIFD)
+        XCTAssertNil(structure.ifd0.entry(for: Tag.copyright))
+        XCTAssertNil(structure.ifd1?.entry(for: Tag.artist))
+        XCTAssertNil(structure.exifIFD?.entry(for: 0xA431))
+        XCTAssertNil(structure.exifIFD?.entry(for: 0xA437))
+        XCTAssertNil(structure.ifd0.entry(for: 0x9C9D))
+        XCTAssertNil(structure.ifd0.entry(for: 0xC68C))
+        XCTAssertEqual(structure.orientation, 6)
+        XCTAssertEqual(structure.iso, 200)
+
+        structure.removeIdentifyingMetadata(keepingExifIFD: false)
+        XCTAssertNil(structure.exifIFD)
+        XCTAssertNil(structure.ifd0.entry(for: Tag.exifIFDPointer))
+    }
+
+    func testJPEGWriteTrimsPaddingThatWouldOverflowAPP1() throws {
+        // Fujifilm pads its EXIF block to ~64 KB (with a pattern, not zeros), so any growth in place overflows
+        var structure = TIFFStructure(byteOrder: .littleEndian)
+        structure.ifd0.set(tagID: Tag.make, value: .ascii("FUJIFILM"))
+        var tiff = TIFFSerializer.serialize(structure)
+        tiff += Data((0..<(65_500 - tiff.count)).map { UInt8(truncatingIfNeeded: $0) })
+        let jpeg = buildJPEG(exif: tiff)
+
+        var read = try EXIFKit.read(from: jpeg)
+        read.ifd0.set(tagID: Tag.software, value: .ascii(String(repeating: "s", count: 200)))
+        let reread = try EXIFKit.read(from: EXIFKit.write(read, to: jpeg))
+        XCTAssertEqual(reread.software, String(repeating: "s", count: 200))
+        XCTAssertEqual(reread.make, "FUJIFILM")
+    }
+
+    func testTIFFWritesIFD1Edits() throws {
+        let tiff = buildCameraTIFF(thumbnail: Data([0xFF, 0xD8, 1, 2, 3, 0xFF, 0xD9]))
+        var structure = try EXIFKit.read(from: tiff, format: .tiff)
+        structure.ifd1?.set(tagID: Tag.artist, value: .ascii("thumb"))
+        let reread = try EXIFKit.read(from: EXIFKit.write(structure, to: tiff, format: .tiff), format: .tiff)
+        XCTAssertEqual(reread.ifd1?.value(for: Tag.artist)?.stringValue, "thumb")
+        XCTAssertEqual(reread.thumbnailData, Data([0xFF, 0xD8, 1, 2, 3, 0xFF, 0xD9]))
+    }
+
+    func testEntriesSharingOneValueCannotAmplifyMemory() throws {
+        // 100 entries all pointing at the same 4 KB value would otherwise read 400 KB from a 5 KB file
+        var writer = ByteWriter(byteOrder: .littleEndian)
+        writer.writeBytes([0x49, 0x49]); writer.writeUInt16(42); writer.writeUInt32(8)
+        let valueOffset: UInt32 = 1214 // header 8 + count 2 + 100 entries * 12 + next 4
+        writer.writeUInt16(100)
+        for i in 0..<100 {
+            writer.writeUInt16(UInt16(0xC000 + i)); writer.writeUInt16(7); writer.writeUInt32(4096); writer.writeUInt32(valueOffset)
+        }
+        writer.writeUInt32(0)
+        writer.writeBytes([UInt8](repeating: 1, count: 4096))
+
+        let structure = try TIFFParser.parse(writer.data)
+        let total = structure.ifd0.entries.compactMap { $0.value.rawData?.count }.reduce(0, +)
+        XCTAssertLessThanOrEqual(total, writer.data.count)
+        XCTAssertGreaterThan(structure.ifd0.entries.count, 0)
+    }
+
+    /// IFD0 → IFD1 (GPS pointer) → IFD2, and a SubIFD off IFD0: only IFD0 and IFD1 are in `TIFFStructure`
+    private func buildMultiPageTIFF() -> Data {
+        let byteOrder = ByteOrder.littleEndian
+        func size(_ ifd: IFD) -> Int { IFDWriter.writeIFD(ifd, baseOffset: 0, byteOrder: byteOrder).count }
+        var ifd0 = IFD(), ifd1 = IFD(), ifd2 = IFD(), sub = IFD(), gps = IFD()
+        ifd0.set(tagID: Tag.make, value: .ascii("Camera"))
+        ifd0.set(tagID: 0x014A, value: .long(0))
+        ifd1.set(tagID: Tag.artist, value: .ascii("page2-owner"))
+        ifd1.set(tagID: Tag.gpsIFDPointer, value: .long(0))
+        ifd2.set(tagID: 0x0100, value: .long(640))
+        ifd2.set(tagID: Tag.artist, value: .ascii("page3-owner"))
+        ifd2.set(tagID: 0x0101, value: .long(480))
+        sub.set(tagID: Tag.copyright, value: .ascii("subifd-owner"))
+        gps.set(tagID: 0x0012, value: .ascii("gps-secret-datum"))
+
+        let o1 = 8 + size(ifd0), o2 = o1 + size(ifd1), oSub = o2 + size(ifd2), oGPS = oSub + size(sub)
+        ifd0.set(tagID: 0x014A, value: .long(UInt32(oSub)))
+        ifd0.nextIFDOffset = UInt32(o1)
+        ifd1.set(tagID: Tag.gpsIFDPointer, value: .long(UInt32(oGPS)))
+        ifd1.nextIFDOffset = UInt32(o2)
+        var writer = ByteWriter(byteOrder: byteOrder)
+        writer.writeBytes([0x49, 0x49]); writer.writeUInt16(42); writer.writeUInt32(8)
+        for (ifd, offset) in [(ifd0, 8), (ifd1, o1), (ifd2, o2), (sub, oSub), (gps, oGPS)] {
+            writer.writeBytes(IFDWriter.writeIFD(ifd, baseOffset: UInt32(offset), byteOrder: byteOrder))
+        }
+        return writer.data
+    }
+
+    func testTIFFStripReachesEveryIFD() throws {
+        let tiff = buildMultiPageTIFF()
+        let ifd2Offset = Int(try XCTUnwrap(EXIFKit.read(from: tiff, format: .tiff).ifd1?.nextIFDOffset))
+        let stripped = try EXIFKit.strip(from: tiff, format: .tiff)
+
+        XCTAssertEqual(stripped.count, tiff.count)
+        for text in ["page2-owner", "page3-owner", "subifd-owner", "gps-secret-datum"] {
+            XCTAssertNil(stripped.range(of: Data(text.utf8)), text)
+        }
+        let reread = try EXIFKit.read(from: stripped, format: .tiff)
+        XCTAssertEqual(reread.make, "Camera")
+        XCTAssertNil(reread.ifd1?.entry(for: Tag.gpsIFDPointer))
+        // Removed entries leave the table; the rest still read, from where they were
+        let ifd2 = try IFDReader.readIFD(from: stripped, at: ifd2Offset, byteOrder: .littleEndian)
+        XCTAssertEqual(ifd2.entries.map(\.tagID), [0x0100, 0x0101])
+        XCTAssertEqual(ifd2.value(for: 0x0101)?.uint32Value, 480)
+    }
+
+    func testJPEGStripKeepsMPFOffsets() throws {
+        func tiff(_ artist: String, orientation: UInt16? = nil) -> Data {
+            var structure = TIFFStructure(byteOrder: .littleEndian)
+            structure.ifd0.set(tagID: Tag.artist, value: .ascii(artist))
+            if let orientation { structure.ifd0.set(tagID: Tag.orientation, value: .short(orientation)) }
+            return TIFFSerializer.serialize(structure)
+        }
+        let secondary = buildJPEG(exif: tiff("secondary-owner"))
+        // XMP after the MPF APP2: removing it would shift the secondary image away from where MPF says it is
+        let jpeg = Data([0xFF, 0xD8])
+            + jpegSegment(0xE1, Data("Exif".utf8) + [0, 0] + tiff("primary-owner", orientation: 6))
+            + jpegSegment(0xE2, Data("MPF\0".utf8) + Data(count: 16))
+            + jpegSegment(0xE1, Data("http://ns.adobe.com/xap/1.0/\0xmp-owner".utf8))
+            + buildMinimalJPEG().dropFirst(2) + secondary
+        func distance(_ data: Data) throws -> Int {
+            (data.count - secondary.count) - (try XCTUnwrap(data.range(of: Data("MPF\0".utf8))).lowerBound)
+        }
+        let stripped = try EXIFKit.strip(from: jpeg)
+
+        XCTAssertEqual(try distance(stripped), try distance(jpeg))
+        for text in ["primary-owner", "secondary-owner", "xmp-owner"] {
+            XCTAssertNil(stripped.range(of: Data(text.utf8)), text)
+        }
+        XCTAssertEqual(try EXIFKit.read(from: stripped).orientation, 6)
+    }
+
+    func testJPEGStripRemovesEXIFWithNonZeroSixthHeaderByte() throws {
+        var structure = TIFFStructure(byteOrder: .littleEndian)
+        structure.ifd0.set(tagID: Tag.artist, value: .ascii("odd-header-owner"))
+        var jpeg = buildJPEG(exif: TIFFSerializer.serialize(structure))
+        jpeg[jpeg.startIndex + 6 + 5] = 0xFF // "Exif\0\xFF": exiftool still reads it
+        XCTAssertNil(try EXIFKit.strip(from: jpeg).range(of: Data("odd-header-owner".utf8)))
+    }
+
+    func testCR3StripZeroesQuickTimeTimes() throws {
+        var ifd0 = IFD()
+        ifd0.set(tagID: Tag.make, value: .ascii("Canon"))
+        let times = Data([0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE])
+        let mvhd = box("mvhd", Data(count: 4) + times + Data(repeating: 0x11, count: 88))
+        let cr3 = buildMinimalCR3(ifd0: ifd0, exif: IFD(), moovExtra: box("trak", box("tkhd", Data(count: 4) + times + Data(count: 72))) + mvhd)
         let stripped = try EXIFKit.strip(from: cr3)
         XCTAssertEqual(stripped.count, cr3.count)
-        XCTAssertEqual(try EXIFKit.read(from: stripped).ifd0.entries.count, 0)
+        XCTAssertNil(stripped.range(of: times))
+        XCTAssertNotNil(stripped.range(of: Data(repeating: 0x11, count: 88))) // only the times
+        XCTAssertEqual(try EXIFKit.read(from: stripped).make, "Canon")
+    }
+
+    func testUnreadableIFD1PointerIsNotZeroedOnEdit() throws {
+        // IFD0's next-IFD pointer lands on bytes that read as a 1040-entry table: IFDReader rejects it,
+        // and an edit must not zero the 12 KB that table would span
+        var structure = TIFFStructure(byteOrder: .littleEndian)
+        structure.ifd0.set(tagID: 0xC000, value: .undefined(Data([0x10, 0x04]) + Data(repeating: 0x22, count: 30)))
+        structure.exifIFD = IFD()
+        structure.exifIFD!.set(tagID: Tag.isoSpeedRatings, value: .short(100))
+        structure.exifIFD!.set(tagID: Tag.makerNote, value: .undefined(Data(repeating: 0x33, count: 20_000)))
+        var tiff = TIFFSerializer.serialize(structure)
+        let bogus = try XCTUnwrap(tiff.range(of: Data([0x10, 0x04, 0x22, 0x22]))).lowerBound
+        let ifd0Count = Int(tiff[8]) | Int(tiff[9]) << 8
+        let nextField = 8 + 2 + ifd0Count * 12
+        tiff.replaceSubrange(nextField..<nextField + 4, with: withUnsafeBytes(of: UInt32(bogus).littleEndian) { Data($0) })
+        let jpeg = buildJPEG(exif: tiff)
+
+        var read = try EXIFKit.read(from: jpeg)
+        XCTAssertNil(read.ifd1)
+        read.ifd0.set(tagID: Tag.software, value: .ascii("edited"))
+        let reread = try EXIFKit.read(from: EXIFKit.write(read, to: jpeg))
+        XCTAssertEqual(reread.software, "edited")
+        XCTAssertEqual(reread.iso, 100)
+        XCTAssertEqual(reread.exifIFD?.value(for: Tag.makerNote)?.rawData, Data(repeating: 0x33, count: 20_000))
+        // Zeroing the EXIF IFD made the rewrite re-append the MakerNote, breaking its relative offsets
+        XCTAssertEqual(try makerNoteOffset(in: XCTUnwrap(reread.sourceTIFFData)), try makerNoteOffset(in: tiff))
+    }
+
+    func testNoOpWriteIsByteFaithful() throws {
+        // Leica stores ASCII without its NUL, cameras leave junk in inline padding and write count-0
+        // strings: re-encoding those moved values and grew the file on a no-op write
+        var w = ByteWriter(byteOrder: .littleEndian)
+        w.writeBytes([0x49, 0x49]); w.writeUInt16(42); w.writeUInt32(8)
+        w.writeUInt16(3)
+        w.writeUInt16(Tag.make); w.writeUInt16(2); w.writeUInt32(7); w.writeUInt32(50)          // "LEICACA", no NUL
+        w.writeUInt16(Tag.orientation); w.writeUInt16(3); w.writeUInt32(1); w.writeBytes([6, 0, 0xAB, 0xAB])
+        w.writeUInt16(Tag.artist); w.writeUInt16(2); w.writeUInt32(0); w.writeUInt32(0)         // count 0
+        w.writeUInt32(0)
+        w.writeBytes(Data("LEICACA".utf8)); w.writeByte(0)
+        let tiff = w.data
+
+        let structure = try EXIFKit.read(from: tiff, format: .tiff)
+        XCTAssertEqual(structure.make, "LEICACA")
+        XCTAssertEqual(try EXIFKit.write(structure, to: tiff, format: .tiff), tiff)
+        let jpeg = buildJPEG(exif: tiff)
+        XCTAssertEqual(try EXIFKit.write(EXIFKit.read(from: jpeg), to: jpeg), jpeg)
+    }
+
+    func testBlankXMPPacketFillsExactly() {
+        for length in [0, 10, 300] {
+            XCTAssertEqual(ISOBMFFParser.blankXMPPacket(length: length).count, length)
+        }
+        let packet = String(decoding: ISOBMFFParser.blankXMPPacket(length: 300), as: UTF8.self)
+        XCTAssertTrue(packet.hasPrefix("<?xpacket begin="))
+        XCTAssertTrue(packet.hasSuffix("<?xpacket end=\"w\"?>"))
+    }
+
+    func testHEIFItemReferencesParse() throws {
+        // pitm v0 (item 1); iref v0 with cdsc: item 5 describes items 1 and 2
+        let meta = box("meta", Data(count: 4)
+                       + box("pitm", Data([0, 0, 0, 0, 0, 1]))
+                       + box("iref", Data(count: 4) + box("cdsc", Data([0, 5, 0, 2, 0, 1, 0, 2])))
+                       + box("hdlr", Data(count: 24)))
+        let parsed = try XCTUnwrap(ISOBMFFParser.parse(meta).first)
+        XCTAssertEqual(ISOBMFFParser.primaryItemID(in: parsed), 1)
+        XCTAssertEqual(ISOBMFFParser.describedItems(in: parsed), [5: [1, 2]])
+    }
+
+    func testStripKeepsSonySR2PrivateButDropsDNGPrivateData() throws {
+        // 0xC634 is SR2Private in Sony ARWs (older bodies' as-shot white balance), DNGPrivateData in DNGs
+        var structure = TIFFStructure(byteOrder: .littleEndian)
+        structure.ifd0.set(tagID: Tag.make, value: .ascii("SONY"))
+        structure.ifd0.set(tagID: 0xC634, value: .long(1234))
+        let arw = TIFFSerializer.serialize(structure)
+        XCTAssertNotNil(try EXIFKit.read(from: EXIFKit.strip(from: arw, format: .arw), format: .arw).ifd0.entry(for: 0xC634))
+        XCTAssertNotNil(try EXIFKit.read(from: EXIFKit.strip(from: arw)).ifd0.entry(for: 0xC634))
+
+        structure.ifd0.set(tagID: 0xC612, value: .bytes([1, 4, 0, 0])) // DNGVersion
+        structure.ifd0.set(tagID: 0xC634, value: .undefined(Data("Adobe\0MakN".utf8)))
+        let dng = TIFFSerializer.serialize(structure)
+        XCTAssertNil(try EXIFKit.read(from: EXIFKit.strip(from: dng, format: .dng), format: .dng).ifd0.entry(for: 0xC634))
+    }
+
+    func testDuplicateTagIsNotReplacedByItsUnreadableCopy() throws {
+        // Make twice: a readable ASCII entry, then one of unknown type 99 (dropped by the reader)
+        var w = ByteWriter(byteOrder: .littleEndian)
+        w.writeBytes([0x49, 0x49]); w.writeUInt16(42); w.writeUInt32(8)
+        w.writeUInt16(3)
+        w.writeUInt16(Tag.make); w.writeUInt16(2); w.writeUInt32(11); w.writeUInt32(50)
+        w.writeUInt16(Tag.make); w.writeUInt16(99); w.writeUInt32(1); w.writeUInt32(0)
+        w.writeUInt16(Tag.orientation); w.writeUInt16(3); w.writeUInt32(1); w.writeUInt32(6)
+        w.writeUInt32(0)
+        w.writeBytes(Data("TestCamera\0".utf8)); w.writeByte(0)
+        let tiff = w.data
+
+        var structure = try EXIFKit.read(from: tiff, format: .tiff)
+        XCTAssertEqual(structure.make, "TestCamera")
+        XCTAssertEqual(try EXIFKit.read(from: EXIFKit.write(structure, to: tiff, format: .tiff), format: .tiff).make, "TestCamera")
+        structure.ifd0.set(tagID: Tag.artist, value: .ascii("A"))
+        let edited = try EXIFKit.read(from: EXIFKit.write(structure, to: tiff, format: .tiff), format: .tiff)
+        XCTAssertEqual(edited.make, "TestCamera")
+        XCTAssertEqual(edited.orientation, 6)
+    }
+
+    /// IFD0 DateTime and EXIF DateTimeOriginal share one value; IFD0 and IFD1 share XResolution
+    private func buildSharedValueTIFF() -> Data {
+        var w = ByteWriter(byteOrder: .littleEndian)
+        w.writeBytes([0x49, 0x49]); w.writeUInt16(42); w.writeUInt32(8)
+        // IFD0 at 8: XResolution, DateTime, ExifIFDPointer; next -> IFD1
+        let ifd0 = 8, ifd1 = ifd0 + 2 + 3 * 12 + 4, exif = ifd1 + 2 + 3 * 12 + 4
+        let date = exif + 2 + 1 * 12 + 4, resolution = date + 20, thumb = resolution + 8
+        w.writeUInt16(3)
+        w.writeUInt16(0x011A); w.writeUInt16(5); w.writeUInt32(1); w.writeUInt32(UInt32(resolution))
+        w.writeUInt16(Tag.dateTime); w.writeUInt16(2); w.writeUInt32(20); w.writeUInt32(UInt32(date))
+        w.writeUInt16(Tag.exifIFDPointer); w.writeUInt16(4); w.writeUInt32(1); w.writeUInt32(UInt32(exif))
+        w.writeUInt32(UInt32(ifd1))
+        // IFD1: XResolution (shared), thumbnail offset/length
+        w.writeUInt16(3)
+        w.writeUInt16(0x011A); w.writeUInt16(5); w.writeUInt32(1); w.writeUInt32(UInt32(resolution))
+        w.writeUInt16(0x0201); w.writeUInt16(4); w.writeUInt32(1); w.writeUInt32(UInt32(thumb))
+        w.writeUInt16(0x0202); w.writeUInt16(4); w.writeUInt32(1); w.writeUInt32(4)
+        w.writeUInt32(0)
+        // EXIF: DateTimeOriginal (shared with IFD0 DateTime)
+        w.writeUInt16(1)
+        w.writeUInt16(Tag.dateTimeOriginal); w.writeUInt16(2); w.writeUInt32(20); w.writeUInt32(UInt32(date))
+        w.writeUInt32(0)
+        w.writeBytes(Data("2020:01:01 10:00:00\0".utf8))
+        w.writeUInt32(72); w.writeUInt32(1)
+        w.writeBytes([0xFF, 0xD8, 0xFF, 0xD9])
+        return w.data
+    }
+
+    func testRewritesNeverZeroBytesAnotherIFDStillUses() throws {
+        let jpeg = buildJPEG(exif: buildSharedValueTIFF())
+        var structure = try EXIFKit.read(from: jpeg)
+        XCTAssertEqual(structure.ifd0.value(for: Tag.dateTime)?.stringValue, "2020:01:01 10:00:00")
+
+        structure.exifIFD?.set(tagID: Tag.dateTimeOriginal, value: .ascii("2021:02:02 11:11:11"))
+        var reread = try EXIFKit.read(from: EXIFKit.write(structure, to: jpeg))
+        XCTAssertEqual(reread.ifd0.value(for: Tag.dateTime)?.stringValue, "2020:01:01 10:00:00")
+        XCTAssertEqual(reread.exifIFD?.value(for: Tag.dateTimeOriginal)?.stringValue, "2021:02:02 11:11:11")
+
+        structure = try EXIFKit.read(from: jpeg)
+        structure.ifd1 = nil
+        reread = try EXIFKit.read(from: EXIFKit.write(structure, to: jpeg))
+        XCTAssertNil(reread.ifd1)
+        XCTAssertEqual(reread.ifd0.value(for: 0x011A)?.doubleValue, 72)
     }
 }

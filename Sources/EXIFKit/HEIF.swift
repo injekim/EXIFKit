@@ -119,34 +119,28 @@ public struct HEIFContainer {
             throw EXIFError.unsupportedFormat("HEIF: Cannot write — no meta/iloc box found")
         }
 
-        // Build new TIFF data
-        let newTIFF = TIFFSerializer.serialize(structure)
-
-        // Build the complete EXIF item: 4-byte prefix + "Exif\0\0" + TIFF
-        var newExifItem = Data()
-        // The 4-byte prefix is a big-endian offset from the end of this field to the TIFF header:
-        // 6 skips "Exif\0\0"
-        newExifItem.append(contentsOf: [0x00, 0x00, 0x00, 0x06])
-        newExifItem.append(contentsOf: [0x45, 0x78, 0x69, 0x66, 0x00, 0x00]) // "Exif\0\0"
-        newExifItem.append(newTIFF)
-
         // Find the EXIF item's location in the file
         guard let exifLocation = try findExifItemLocation(meta: meta, iloc: iloc, fileSize: data.count) else {
             throw EXIFError.unsupportedFormat("HEIF: Cannot locate EXIF item for writing")
         }
+        let oldRange = (data.startIndex + exifLocation.offset)..<(data.startIndex + exifLocation.offset + exifLocation.length)
+
+        // Build the complete EXIF item: 4-byte prefix + "Exif\0\0" + TIFF.
+        // The prefix is a big-endian offset from the end of this field to the TIFF header: 6 skips "Exif\0\0".
+        let newTIFF = try TIFFSerializer.serialize(structure, replacing: ISOBMFFParser.tiffData(inExifItem: data[oldRange]))
+        var newExifItem = Data([0x00, 0x00, 0x00, 0x06, 0x45, 0x78, 0x69, 0x66, 0x00, 0x00])
+        newExifItem.append(newTIFF)
 
         var mutableData = data
 
         if newExifItem.count <= exifLocation.length {
             // In-place replacement (pad with zeros)
-            let start = mutableData.startIndex + exifLocation.offset
-            let end = start + exifLocation.length
-            var padded = newExifItem
-            padded.append(Data(count: exifLocation.length - newExifItem.count))
-            mutableData.replaceSubrange(start..<end, with: padded)
+            mutableData.replaceSubrange(oldRange, with: newExifItem + Data(count: exifLocation.length - newExifItem.count))
         } else {
             // Append strategy: wrap the new item in its own top-level mdat (keeping the
-            // file a valid box sequence) and repoint the item's iloc extent at it
+            // file a valid box sequence) and repoint the item's iloc extent at it.
+            // The old copy is zeroed so replaced values (an old GPS position, say) don't linger.
+            mutableData.resetBytes(in: oldRange)
             var mdatHeader = ByteWriter(byteOrder: .bigEndian)
             mdatHeader.writeUInt32(UInt32(newExifItem.count + 8))
             mdatHeader.writeBytes(Data("mdat".utf8))
@@ -166,7 +160,8 @@ public struct HEIFContainer {
         return mutableData
     }
 
-    /// Strip EXIF from a HEIF file by zeroing out the EXIF item data
+    /// Strip EXIF and XMP from a HEIF file by zeroing the Exif item and any XMP
+    /// ("application/rdf+xml" mime) items. Orientation in HEIF lives in `irot`/`imir`, not EXIF.
     public static func stripEXIF(from data: Data) throws -> Data {
         let boxes = try ISOBMFFParser.parse(data)
 
@@ -175,16 +170,39 @@ public struct HEIFContainer {
             throw EXIFError.unsupportedFormat("HEIF: Cannot strip — no meta/iloc box found")
         }
 
-        guard let exifLocation = try findExifItemLocation(meta: meta, iloc: iloc, fileSize: data.count) else {
-            // No EXIF to strip
-            return data
-        }
+        let infos = ISOBMFFParser.itemInfos(in: meta)
+        // XMP describing an auxiliary image (HDR gain map, depth) holds rendering data, not identifying data: keep it
+        let primary = ISOBMFFParser.primaryItemID(in: meta)
+        let described = ISOBMFFParser.describedItems(in: meta)
+        let xmpIDs = Set(infos.filter { info in
+            guard info.contentType == "application/rdf+xml" else { return false }
+            let targets = described[info.id] ?? []
+            return targets.isEmpty || primary == nil || targets.contains(primary!)
+        }.map(\.id))
+        let ids = Set(infos.filter { $0.type == Data("Exif".utf8) }.map(\.id)).union(xmpIDs)
+        guard !ids.isEmpty else { return data }
 
         var mutableData = data
-        let start = mutableData.startIndex + exifLocation.offset
-        let end = start + exifLocation.length
-        let zeros = Data(count: exifLocation.length)
-        mutableData.replaceSubrange(start..<end, with: zeros)
+        for item in try ItemLocations(iloc).items where ids.contains(item.itemID) {
+            guard item.constructionMethod == 0 else {
+                throw EXIFError.invalidHEIF("Metadata item stored with construction method \(item.constructionMethod) is not supported")
+            }
+            let ranges = try item.extents.map { extent in
+                guard let range = item.fileRange(of: extent, fileSize: data.count) else {
+                    throw EXIFError.invalidHEIF("Metadata item extends past end of file")
+                }
+                return range
+            }
+            // An XMP item stays declared, so it gets an empty packet (readers flag zeros as invalid XMP)
+            var fill = xmpIDs.contains(item.itemID)
+                ? ISOBMFFParser.blankXMPPacket(length: ranges.reduce(0) { $0 + $1.count })[...]
+                : Data(count: ranges.reduce(0) { $0 + $1.count })[...]
+            for range in ranges {
+                let start = mutableData.startIndex + range.lowerBound
+                mutableData.replaceSubrange(start..<start + range.count, with: fill.prefix(range.count))
+                fill = fill.dropFirst(range.count)
+            }
+        }
 
         return mutableData
     }

@@ -32,6 +32,9 @@ public enum Tag {
     public static let copyright:        UInt16 = 0x8298
     public static let jpegInterchangeFormat:       UInt16 = 0x0201
     public static let jpegInterchangeFormatLength: UInt16 = 0x0202
+    public static let xmp:              UInt16 = 0x02BC  // XMP packet
+    public static let iptc:             UInt16 = 0x83BB  // IPTC-NAA
+    public static let photoshop:        UInt16 = 0x8649  // Photoshop image resources (may hold IPTC)
 
     // MARK: Pointers to sub-IFDs
     public static let exifIFDPointer:   UInt16 = 0x8769
@@ -125,6 +128,9 @@ public enum Tag {
         interopIFDPointer: "InteropIFDPointer",
         jpegInterchangeFormat: "JPEGInterchangeFormat",
         jpegInterchangeFormatLength: "JPEGInterchangeFormatLength",
+        xmp: "XMP",
+        iptc: "IPTC-NAA",
+        photoshop: "PhotoshopSettings",
         exposureTime: "ExposureTime",
         fNumber: "FNumber",
         exposureProgram: "ExposureProgram",

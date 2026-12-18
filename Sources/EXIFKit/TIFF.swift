@@ -184,10 +184,70 @@ public struct TIFFStructure: Sendable {
         return d + m / 60.0 + s / 3600.0
     }
 
+    /// Tags that say who took a photo, where, or when, or that identify the device
+    static let identifyingImageTags: [UInt16] = [
+        Tag.artist, Tag.copyright, Tag.imageDescription, Tag.dateTime, 0x013C, // HostComputer
+        0x9003, 0x9010, 0x9011, // TIFF/EP DateTimeOriginal, offset times (some RAWs keep them in IFD0)
+        Tag.xmp, Tag.iptc, Tag.photoshop,
+        0x9C9B, 0x9C9C, 0x9C9D, 0x9C9E, 0x9C9F, // Windows XPTitle, XPComment, XPAuthor, XPKeywords, XPSubject
+        0xC62F, // DNG CameraSerialNumber
+        0xC65D, 0xC68B, 0xC68C, // DNG RawDataUniqueID, OriginalRawFileName, OriginalRawFileData (the whole source RAW)
+    ]
+    /// DNGPrivateData, a copy of the MakerNote: identifying only in a DNG. Sony ARWs use the same tag
+    /// for SR2Private, which holds the as-shot white balance of older bodies (NEX, A6000).
+    static let dngPrivateData: UInt16 = 0xC634
+    static let dngVersion: UInt16 = 0xC612
+
+    static let identifyingExifTags: [UInt16] = [
+        Tag.dateTimeOriginal, Tag.dateTimeDigitized, Tag.offsetTime, Tag.offsetTimeOriginal, 0x9012,
+        0x9290, 0x9291, 0x9292, // SubSecTime*
+        0x9286, // UserComment
+        0xA420, // ImageUniqueID
+        0xA430, 0xA431, 0xA435, // CameraOwnerName, BodySerialNumber, LensSerialNumber
+        0xA437, 0xA438, // EXIF 3.0 Photographer, ImageEditor
+    ]
+
+    /// Remove GPS and the tags that identify the person, place, time or device, keeping what a
+    /// RAW decoder needs. With `keepingExifIFD` false the whole EXIF IFD goes.
+    ///
+    /// The MakerNote stays with the EXIF IFD: decoders need it (Nikon linearisation, Canon white
+    /// balance, Olympus/Pentax decode parameters), though it can hold serial numbers.
+    mutating func removeIdentifyingMetadata(keepingExifIFD: Bool) {
+        gpsIFD = nil
+        ifd0.remove(tagID: Tag.gpsIFDPointer)
+        let dng = ifd0.entry(for: Self.dngVersion) != nil
+        for tag in Self.identifyingImageTags + (dng ? [Self.dngPrivateData] : []) {
+            ifd0.remove(tagID: tag)
+            ifd1?.remove(tagID: tag)
+        }
+        if keepingExifIFD {
+            for tag in Self.identifyingExifTags { exifIFD?.remove(tagID: tag) }
+        } else {
+            exifIFD = nil
+            ifd0.remove(tagID: Tag.exifIFDPointer)
+        }
+    }
+
+    /// What strip keeps: just a non-default Orientation, or nil if there is none
+    static func orientationOnly(of structure: TIFFStructure) -> TIFFStructure? {
+        guard let orientation = structure.orientation, orientation != 1 else { return nil }
+        var kept = TIFFStructure(byteOrder: structure.byteOrder)
+        kept.ifd0.set(tagID: Tag.orientation, value: .short(orientation))
+        return kept
+    }
+
     // MARK: - Mutation helpers
 
-    /// Set GPS coordinates
-    public mutating func setGPSCoordinates(latitude: Double, longitude: Double, altitude: Double? = nil) {
+    /// Set GPS coordinates.
+    ///
+    /// - Throws: `EXIFError.writeFailed` if a coordinate is not finite or out of range
+    ///   (latitude -90...90, longitude -180...180), or the altitude is beyond what GPSAltitude
+    ///   (an unsigned rational, stored here in millimetres) can hold: ±4,294,967 m.
+    public mutating func setGPSCoordinates(latitude: Double, longitude: Double, altitude: Double? = nil) throws {
+        guard (-90.0...90.0).contains(latitude), (-180.0...180.0).contains(longitude),
+              (-4_294_967.0...4_294_967.0).contains(altitude ?? 0) else {
+            throw EXIFError.writeFailed("Invalid GPS coordinates: \(latitude), \(longitude), altitude \(altitude.map { "\($0)" } ?? "nil")")
+        }
         if gpsIFD == nil { gpsIFD = IFD() }
 
         // Latitude
@@ -214,14 +274,12 @@ public struct TIFFStructure: Sendable {
 
     /// Convert decimal degrees to DMS as 3 URationals
     private func decimalToDMS(_ decimal: Double) -> [URational] {
-        let d = Int(decimal)
-        let mFull = (decimal - Double(d)) * 60.0
-        let m = Int(mFull)
-        let s = (mFull - Double(m)) * 60.0
+        // Round once, in units of 1/10000 arcsecond, so seconds can't round up to 60
+        let total = UInt64((decimal * 36_000_000).rounded())
         return [
-            URational(numerator: UInt32(d), denominator: 1),
-            URational(numerator: UInt32(m), denominator: 1),
-            URational(numerator: UInt32((s * 10000).rounded()), denominator: 10000)
+            URational(numerator: UInt32(total / 36_000_000), denominator: 1),
+            URational(numerator: UInt32(total / 600_000 % 60), denominator: 1),
+            URational(numerator: UInt32(total % 600_000), denominator: 10000)
         ]
     }
 }
@@ -238,6 +296,11 @@ public struct TIFFParser {
 
     /// Parse TIFF data starting from the byte-order marker.
     public static func parse(_ data: Data) throws -> TIFFStructure {
+        try parse(data, magic: [42])
+    }
+
+    /// Parse with the given accepted magic numbers (ORF uses 0x4F52/0x5352, RW2 0x0055).
+    static func parse(_ data: Data, magic accepted: Set<UInt16>) throws -> TIFFStructure {
         guard data.count >= 8 else {
             throw EXIFError.invalidTIFFHeader
         }
@@ -259,9 +322,9 @@ public struct TIFFParser {
 
         reader.byteOrder = byteOrder
 
-        // Magic number: must be 42 (0x002A)
+        // Magic number: 42 (0x002A) for standard TIFF
         let magic = try reader.readUInt16()
-        guard magic == 42 else {
+        guard accepted.contains(magic) else {
             throw EXIFError.invalidTIFFHeader
         }
 
@@ -309,6 +372,29 @@ extension TIFFStructure {
 }
 
 // MARK: - TIFF Serializer
+
+extension TIFFSerializer {
+    /// Serialize `structure` to replace `existing`, the EXIF block currently in a container.
+    ///
+    /// When `structure` was read from `existing`, the block is rewritten in place rather than rebuilt,
+    /// so unchanged values keep their offsets. That matters for MakerNotes: Canon, Sony, Panasonic and
+    /// others store offsets inside them relative to the TIFF header, which a rebuild would invalidate.
+    ///
+    /// - Parameter limit: The most bytes the container holds (JPEG APP1). Past it, the block is rewritten
+    ///   again without the padding that follows its last IFD value, so growth can take its place.
+    static func serialize(_ structure: TIFFStructure, replacing existing: Data?, limit: Int = .max) throws -> Data {
+        guard let existing, structure.sourceTIFFData == existing,
+              let original = try? TIFFParser.parse(existing) else {
+            return serialize(structure)
+        }
+        let block = try TIFFFileContainer.writeEXIFInternal(structure, to: existing, originalStructure: original, embedded: true)
+        guard block.count > limit else { return block }
+        // Only when needed: a MakerNote could point into that padding (e.g. at a preview), unseen by the IFDs
+        let used = existing.prefix(TIFFFileContainer.usedLength(of: existing, structure: original))
+        return try TIFFFileContainer.writeEXIFInternal(structure, to: Data(used), originalStructure: original, embedded: true)
+    }
+}
+
 
 /// Rebuilds a complete TIFF data block from a TIFFStructure.
 ///

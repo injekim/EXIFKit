@@ -10,6 +10,7 @@ private enum JPEGMarker {
     static let eoi:     UInt8 = 0xD9  // End of Image
     static let app0:    UInt8 = 0xE0  // JFIF
     static let app1:    UInt8 = 0xE1  // EXIF / XMP
+    static let app13:   UInt8 = 0xED  // Photoshop IRB (IPTC)
     static let sos:     UInt8 = 0xDA  // Start of Scan (image data follows)
 }
 
@@ -44,8 +45,20 @@ public struct JPEGContainer {
         var data: Data  // everything after the 2-byte length field
 
         /// Is this an EXIF APP1 segment?
+        /// Is this an EXIF APP1 segment? Readers (exiftool) accept any byte after "Exif\0", and so do we
         var isEXIF: Bool {
-            marker == JPEGMarker.app1 && data.count >= 6 && data.prefix(6) == exifHeader
+            marker == JPEGMarker.app1 && data.count >= 6 && data.prefix(5) == exifHeader.prefix(5)
+        }
+
+        /// The MPF index (APP2 "MPF\0"), whose offsets to the images after the primary one count from itself
+        var isMPF: Bool {
+            marker == 0xE2 && data.starts(with: Data("MPF\0".utf8))
+        }
+
+        /// XMP (APP1 "http://ns.adobe.com/...", including extended XMP) or Photoshop IRB/IPTC (APP13)
+        var isXMPOrIPTC: Bool {
+            (marker == JPEGMarker.app1 && data.starts(with: Data("http://ns.adobe.com/".utf8)))
+                || marker == JPEGMarker.app13
         }
     }
 
@@ -79,7 +92,9 @@ public struct JPEGContainer {
         var (segments, sosOffset) = try parseSegments(jpegData)
 
         // Build the new APP1 payload: "Exif\0\0" + TIFF data
-        let tiffData = TIFFSerializer.serialize(structure)
+        let existing = segments.first(where: { $0.isEXIF }).map { Data($0.data.dropFirst(6)) }
+        // APP1 holds 65535 bytes, counting its 2-byte length and the 6-byte "Exif\0\0" header
+        let tiffData = try TIFFSerializer.serialize(structure, replacing: existing, limit: 65535 - 2 - 6)
         var app1Payload = exifHeader
         app1Payload.append(tiffData)
         // The segment length field is a UInt16 that counts itself.
@@ -99,11 +114,59 @@ public struct JPEGContainer {
         return try assembleJPEG(segments: segments, sosOffset: sosOffset, originalData: jpegData)
     }
 
-    /// Remove all EXIF data from a JPEG file.
+    /// Remove EXIF, XMP and IPTC metadata from a JPEG file.
+    ///
+    /// A non-default Orientation is kept (in a minimal EXIF block), so the image doesn't display rotated.
     public static func stripEXIF(from jpegData: Data) throws -> Data {
         var (segments, sosOffset) = try parseSegments(jpegData)
-        segments.removeAll(where: { $0.isEXIF })
-        return try assembleJPEG(segments: segments, sosOffset: sosOffset, originalData: jpegData)
+        let exif = segments.first(where: { $0.isEXIF }).flatMap { try? TIFFParser.parse(Data($0.data.dropFirst(6))) }
+        // Removing a segment after the MPF one would break its offsets: those are zeroed below instead
+        let mpf = segments.firstIndex(where: \.isMPF) ?? segments.endIndex
+        segments = segments.enumerated().filter { $0.offset >= mpf || !($0.element.isEXIF || $0.element.isXMPOrIPTC) }.map(\.element)
+        var stripped = try assembleJPEG(segments: segments, sosOffset: sosOffset, originalData: jpegData)
+        // Also reaches the images after the primary one (MPF: gain maps, depth, previews), which carry their own EXIF
+        scrubEmbeddedMetadata(in: &stripped)
+        guard let exif, let orientation = TIFFStructure.orientationOnly(of: exif) else { return stripped }
+        return try writeEXIF(orientation, to: stripped)
+    }
+
+    /// Zero the payload of every EXIF, XMP and Photoshop/IPTC segment of the JPEGs embedded in `data`
+    /// (RAW previews, MPF images) and make it a comment (COM) segment of the same length, so nothing
+    /// moves, the JPEGs stay valid and readers don't flag an unknown APP1.
+    ///
+    /// A marker byte pair can't occur inside entropy-coded data (0xFF is stuffed), and the
+    /// 6-to-20-byte header match makes a false hit in other binary data vanishingly unlikely.
+    static func scrubEmbeddedMetadata(in data: inout Data, from start: Int = 0, includingEXIF: Bool = true) {
+        let signatures: [(marker: UInt8, header: [UInt8])] =
+            (includingEXIF ? [(JPEGMarker.app1, [UInt8](exifHeader.prefix(5)))] : [])
+            + [(JPEGMarker.app1, Array("http://ns.adobe.com/".utf8)),
+               (JPEGMarker.app13, Array("Photoshop 3.0\0".utf8))]
+        var payloads: [Range<Int>] = []
+        data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            var i = max(start, 0)
+            while i + 4 <= bytes.count {
+                guard bytes[i] == JPEGMarker.prefix, bytes[i + 1] == JPEGMarker.app1 || bytes[i + 1] == JPEGMarker.app13 else {
+                    i += 1
+                    continue
+                }
+                let length = Int(bytes[i + 2]) << 8 | Int(bytes[i + 3])
+                let payload = (i + 4)..<(i + 2 + max(length, 2)) // a length below 2 is invalid: no payload
+                let matches = payload.upperBound <= bytes.count && signatures.contains { sig in
+                    sig.marker == bytes[i + 1] && payload.count >= sig.header.count
+                        && sig.header.elementsEqual(bytes[payload.lowerBound..<payload.lowerBound + sig.header.count])
+                }
+                if matches {
+                    payloads.append(payload)
+                    i = payload.upperBound
+                } else {
+                    i += 1
+                }
+            }
+        }
+        for payload in payloads {
+            data.resetBytes(in: (data.startIndex + payload.lowerBound)..<(data.startIndex + payload.upperBound))
+            data[data.startIndex + payload.lowerBound - 3] = 0xFE // COM
+        }
     }
 
     // MARK: - Segment Parsing

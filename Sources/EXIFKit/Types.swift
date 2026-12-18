@@ -84,7 +84,9 @@ public struct URational: Equatable, Hashable, CustomStringConvertible, Sendable 
     /// Convenience: create from a double with a given denominator precision
     public init(_ value: Double, precision: UInt32 = 10000) {
         self.denominator = precision
-        self.numerator = UInt32(clamping: Int64((value * Double(precision)).rounded()))
+        let scaled = (value * Double(precision)).rounded()
+        // Clamp before converting: Int64(_:) traps on NaN, infinity and out-of-range values
+        self.numerator = scaled.isNaN ? 0 : UInt32(min(max(scaled, 0), Double(UInt32.max)))
     }
 }
 
@@ -110,7 +112,8 @@ public struct SRational: Equatable, Hashable, CustomStringConvertible, Sendable 
     /// Convenience: create from a double
     public init(_ value: Double, precision: Int32 = 10000) {
         self.denominator = precision
-        self.numerator = Int32(clamping: Int64((value * Double(precision)).rounded()))
+        let scaled = (value * Double(precision)).rounded()
+        self.numerator = scaled.isNaN ? 0 : Int32(min(max(scaled, Double(Int32.min)), Double(Int32.max)))
     }
 }
 

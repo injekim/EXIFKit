@@ -6,3 +6,9 @@ DerivedData/
 .swiftpm/configuration/registries.json
 .swiftpm/xcode/package.xcworkspace/contents.xcworkspacedata
 .netrc
+
+# Real-camera test fixtures: downloaded/built by Scripts/fetch_fixtures.py, never committed (licences, size)
+Tests/Fixtures/real/
+# Output of Scripts/verify_real_files.py
+Tests/Fixtures/verification/
+__pycache__/
