@@ -30,6 +30,15 @@ These compile unchanged but act differently:
 - **Reading** skips entries it can't read instead of throwing.
 - **`EXIFKit.read(from: URL)`** detects the format from the file's contents first, then the extension.
 - **`URational`/`SRational(_:precision:)`** clamp NaN, infinite and out-of-range values instead of trapping.
+- **Writing a structure from another image, or a fresh one, into a TIFF, DNG or TIFF-based RAW** takes only
+  its metadata: IFD0's descriptive tags (DocumentName, ImageDescription, Software, DateTime, Artist,
+  HostComputer, Copyright, XMP, IPTC, Photoshop, Rating, RatingPercent, XP tags), Make/Model when the file
+  is a plain TIFF with no MakerNote, and the EXIF and GPS IFDs. Descriptive tags the structure lacks are removed, as before,
+  so the file's XMP and IPTC go when the source has none. The file keeps its image layout, Orientation,
+  SubIFDs, DNG tags, IFD1, MakerNote, CFAPattern and Interop IFD, and in a RAW, DNG or TIFF with a
+  MakerNote its Make/Model.
+  Before, IFD0 and IFD1 were replaced wholesale, which left most RAWs undecodable. A structure read from
+  the same image bytes, even before an earlier write to the file, is written as before.
 
 ### Fixed
 
@@ -45,6 +54,11 @@ These compile unchanged but act differently:
 - Values over 10 MB are read; the bytes one IFD may read are capped at the file size
 - ORF/RW2 parse their IFD1 thumbnail
 - `dump` no longer traps on zero or tiny exposure times
+- Writing a structure of the other byte order (e.g. read from a little-endian CR2) into a TIFF or RAW no
+  longer destroys the file; it is written in the file's byte order, and IPTC stored as LONG keeps its bytes
+- HEIF: an Exif item that grows is repointed through `base_offset` where the iloc has one, so exiv2 reads
+  it (libheif's layout); `base_offset` with no extent offset field no longer throws
+- HEIF with several images: the primary image's Exif item is read and written, not the first one listed
 
 ### Added
 

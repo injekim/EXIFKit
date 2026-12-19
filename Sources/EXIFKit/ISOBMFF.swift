@@ -281,9 +281,16 @@ public struct ISOBMFFParser {
         return tiff(at: 4 + headerOffset) ?? tiff(at: 10) ?? tiff(at: 6) ?? tiff(at: 0)
     }
 
-    /// Find the item ID of the "Exif" item from the iinf box (0 if none)
+    /// Find the item ID of the "Exif" item from the iinf box (0 if none): the one describing the primary
+    /// image when the file holds several, else the first
     static func findExifItemID(in meta: ISOBMFFBox) -> UInt32 {
-        itemInfos(in: meta).first(where: { $0.type == Data("Exif".utf8) })?.id ?? 0
+        let ids = itemInfos(in: meta).filter { $0.type == Data("Exif".utf8) }.map(\.id)
+        // An Exif item describing a grid's tile rather than the grid primary falls back to the first
+        if ids.count > 1, let primary = primaryItemID(in: meta) {
+            let described = describedItems(in: meta)
+            if let id = ids.first(where: { described[$0]?.contains(primary) == true }) { return id }
+        }
+        return ids.first ?? 0
     }
 
     /// Each `infe` entry (version 2+): item ID, 4-byte item type, and for "mime" items the content type
@@ -392,6 +399,8 @@ struct ItemLocations {
         /// 0 = file offsets, 1 = offsets into `idat`, 2 = item references
         let constructionMethod: UInt16
         let baseOffset: UInt64
+        /// Position of the base_offset field within the iloc box's `payloadData` (meaningful when `baseOffsetSize` > 0)
+        let baseOffsetFieldPosition: Int
         let extents: [Extent]
 
         /// The extent's byte range in the file, or nil if it doesn't fit within `fileSize`
@@ -402,9 +411,10 @@ struct ItemLocations {
         }
     }
 
-    /// Byte widths of the extent offset/length fields (0, 4 or 8)
+    /// Byte widths of the extent offset/length and base_offset fields (0, 4 or 8)
     let offsetSize: Int
     let lengthSize: Int
+    let baseOffsetSize: Int
     let items: [Item]
 
     init(_ iloc: ISOBMFFBox) throws {
@@ -432,6 +442,7 @@ struct ItemLocations {
             let itemID = try version < 2 ? UInt32(reader.readUInt16()) : reader.readUInt32()
             let constructionMethod = try version >= 1 ? reader.readUInt16() & 0x0F : 0
             _ = try reader.readUInt16() // data_reference_index
+            let baseOffsetPosition = reader.offset
             let baseOffset = try read(baseOffsetSize)
             let extentCount = Int(try reader.readUInt16())
 
@@ -446,11 +457,12 @@ struct ItemLocations {
                                       offsetFieldPosition: offsetPosition, lengthFieldPosition: lengthPosition))
             }
             items.append(Item(itemID: itemID, constructionMethod: constructionMethod,
-                              baseOffset: baseOffset, extents: extents))
+                              baseOffset: baseOffset, baseOffsetFieldPosition: baseOffsetPosition, extents: extents))
         }
 
         self.offsetSize = offsetSize
         self.lengthSize = lengthSize
+        self.baseOffsetSize = baseOffsetSize
         self.items = items
     }
 }

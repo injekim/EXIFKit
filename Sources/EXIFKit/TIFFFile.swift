@@ -23,6 +23,14 @@ public struct TIFFFileContainer {
         0x0202, // JPEGInterchangeFormatLength
     ]
 
+    // IFD0 tags a structure from another file may bring (plus Make/Model into a plain TIFF). The rest (image
+    // layout, SubIFDs, DNG colour data, vendor tags, Orientation/resolution, which describe these pixels) stay the target's.
+    private static let foreignIFD0Tags: Set<UInt16> = [
+        0x010D, Tag.imageDescription, Tag.software, Tag.dateTime, Tag.artist,
+        0x013C, Tag.xmp, 0x4746, 0x4749, Tag.copyright, Tag.iptc, Tag.photoshop,
+        0x9C9B, 0x9C9C, 0x9C9D, 0x9C9E, 0x9C9F,
+    ]
+
     // MARK: - Reading
 
     public static func readEXIF(from data: Data) throws -> TIFFStructure {
@@ -49,7 +57,23 @@ public struct TIFFFileContainer {
         embedded: Bool = false
     ) throws -> Data {
         var data = originalData
-        let byteOrder = structure.byteOrder
+        // The target's own byte order: a structure read from another file may use the other one
+        let byteOrder = original.byteOrder
+        // From another file (or built fresh): written as-is, its IFD0 and IFD1 would describe the wrong pixels
+        let sameImage = embedded || structure.sourceTIFFData == originalData
+            || isSameImage(structure, as: original, in: originalData)
+        var structure = sameImage ? structure : metadata(of: structure, keepingImageOf: original, in: originalData)
+        // IPTC is a byte stream Photoshop stores as LONG: re-encoded in the other byte order, it would be scrambled
+        if structure.byteOrder != byteOrder, let value = structure.ifd0.value(for: Tag.iptc) {
+            var words: [UInt32] = []
+            if case .long(let word) = value { words = [word] }
+            if case .longs(let list) = value { words = list }
+            if !words.isEmpty {
+                var writer = ByteWriter(byteOrder: structure.byteOrder)
+                words.forEach { writer.writeUInt32($0) }
+                structure.ifd0.set(tagID: Tag.iptc, value: .undefined(writer.data))
+            }
+        }
 
         var reader = ByteReader(data: data, byteOrder: byteOrder)
         try reader.seek(to: 4)
@@ -114,6 +138,80 @@ public struct TIFFFileContainer {
         }
 
         return data
+    }
+
+    /// Whether `structure` was read from the image in `data`, possibly before an earlier write. Writes never move
+    /// or change image data, so the target's image bytes must be in `structure`'s source at the same offsets.
+    /// Equal offsets alone aren't enough: every RW2 holds the same IFD0 placeholders, same-size TIFFs the same strips.
+    /// shortcut: compares only each range's first 1 MB (RW2 raw data: 64 KB), so two shots identical there pass as one;
+    /// sensor noise makes that unlikely for real shots. Compare whole ranges if a real pair ever collides.
+    private static func isSameImage(_ structure: TIFFStructure, as original: TIFFStructure, in data: Data) -> Bool {
+        guard let source = structure.sourceTIFFData,
+              imageDataTags.union([0x014A, 0x0118]).allSatisfy({ structure.ifd0.value(for: $0) == original.ifd0.value(for: $0) })
+        else { return false }
+        func numbers(_ value: TagValue?) -> [Int] {
+            switch value {
+            case .short(let v)?: return [Int(v)]
+            case .shorts(let v)?: return v.map(Int.init)
+            case .long(let v)?: return [Int(v)]
+            case .longs(let v)?: return v.map(Int.init)
+            default: return []
+            }
+        }
+        // Real files have a handful of SubIFDs; a crafted pointer list mustn't multiply the work
+        let subIFDs = Set(numbers(original.ifd0.value(for: 0x014A))).prefix(16).compactMap {
+            try? IFDReader.readIFD(from: data, at: $0, byteOrder: original.byteOrder)
+        }
+        var ranges: Set<Range<Int>> = []
+        for ifd in [original.ifd0] + (original.ifd1.map { [$0] } ?? []) + subIFDs {
+            for (offsets, counts) in [(0x0111, 0x0117), (0x0144, 0x0145), (Tag.jpegInterchangeFormat, Tag.jpegInterchangeFormatLength)] {
+                for (offset, count) in zip(numbers(ifd.value(for: UInt16(offsets))), numbers(ifd.value(for: UInt16(counts)))) {
+                    ranges.insert(offset..<offset + min(count, 1 << 20)) // a prefix tells images apart
+                }
+            }
+        }
+        if magic(of: data, byteOrder: original.byteOrder) == 0x0055, let raw = numbers(original.ifd0.value(for: 0x0118)).first {
+            ranges.insert(raw..<raw + (1 << 16)) // RW2 RawDataOffset; its IFD0 strips are placeholders
+        }
+        let comparable = ranges.filter { !$0.isEmpty && $0.upperBound <= data.count && $0.upperBound <= source.count }
+        return !comparable.isEmpty && comparable.allSatisfy {
+            data[data.startIndex + $0.lowerBound..<data.startIndex + $0.upperBound]
+                == source[source.startIndex + $0.lowerBound..<source.startIndex + $0.upperBound]
+        }
+    }
+
+    private static func magic(of data: Data, byteOrder: ByteOrder) -> UInt16? {
+        var reader = ByteReader(data: data, byteOrder: byteOrder)
+        guard (try? reader.seek(to: 2)) != nil else { return nil }
+        return try? reader.readUInt16()
+    }
+
+    /// `structure`'s metadata on `original`'s image: IFD0's metadata tags and the EXIF and GPS IFDs come from
+    /// `structure`; everything decoders read (the rest of IFD0, IFD1, the MakerNote, the EXIF CFAPattern that
+    /// LibRaw reads for Olympus) and pointers into the target file (InteropIFD) stay `original`'s.
+    private static func metadata(of structure: TIFFStructure, keepingImageOf original: TIFFStructure, in data: Data) -> TIFFStructure {
+        var result = structure
+        result.ifd0 = original.ifd0
+        // RAW decoders pick their decoder from Make/Model, so a RAW or DNG keeps its own; a plain TIFF takes the source's
+        let isRAW = original.exifIFD?.entry(for: Tag.makerNote) != nil || original.ifd0.entry(for: 0xC612) != nil
+            || original.ifd0.entry(for: 0x014A) != nil || magic(of: data, byteOrder: original.byteOrder) != 42
+        for tag in foreignIFD0Tags.union(isRAW ? [] : [Tag.make, Tag.model]) {
+            if let entry = structure.ifd0.entry(for: tag) {
+                result.ifd0.set(tagID: tag, value: entry.value)
+            } else {
+                result.ifd0.remove(tagID: tag)
+            }
+        }
+        result.ifd1 = original.ifd1
+        let targetTags = [Tag.makerNote, Tag.interopIFDPointer, 0xA302]
+        let keep = targetTags.compactMap { original.exifIFD?.entry(for: $0) }
+        if result.exifIFD != nil || !keep.isEmpty {
+            var exif = result.exifIFD ?? IFD()
+            targetTags.forEach { exif.remove(tagID: $0) }
+            for entry in keep { exif.set(tagID: entry.tagID, value: entry.value) }
+            result.exifIFD = exif
+        }
+        return result
     }
 
     /// Write `ifd` over the IFD it replaces: unchanged values keep their original bytes, and the
