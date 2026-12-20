@@ -218,12 +218,12 @@ public enum EXIFKit {
         case .png:
             return try PNGContainer.writeEXIF(structure, to: data)
         case .tiff, .dng, .cr2, .nef, .arw, .pef, .orf:
-            let originalGPS = try read(from: data, format: format).gpsIFD
+            let gpsChanged = try structure.gpsIFD == nil || !IFD.sameEntries(read(from: data, format: format).gpsIFD, structure.gpsIFD)
             var result = format == .tiff || format == .dng
                 ? try TIFFFileContainer.writeEXIF(structure, to: data) : try RAWContainer.writeEXIF(structure, to: data)
-            // Preview JPEGs (Apple ProRAW) carry their own copy of the location: a changed or removed one goes
+            // Preview JPEGs (Apple ProRAW) carry their own copy of the location: a changed or absent one goes
             // there too. It is removed, not updated: a preview stored as a strip has no room to grow.
-            if !IFD.sameEntries(originalGPS, structure.gpsIFD) { try JPEGContainer.removeEmbeddedGPS(in: &result) }
+            if gpsChanged { JPEGContainer.removeEmbeddedGPS(in: &result) }
             return result
         case .rw2:
             return try RAWContainer.writeEXIF(structure, to: data) // its JpgFromRaw holds the EXIF and GPS IFDs

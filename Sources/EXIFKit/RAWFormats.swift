@@ -186,18 +186,25 @@ public struct RAWContainer {
     }
 
     /// Panasonic uses magic 0x0055 instead of 42. Its IFD0 holds a small EXIF IFD; the camera's full one
-    /// (ISO, exposure, MakerNote) and, on GPS bodies, the only GPS IFD are in the JpgFromRaw (IFD0 0x002E): those are read.
+    /// (ISO, exposure, MakerNote), on GPS bodies the only GPS IFD, and the descriptive IFD0 tags (Software,
+    /// DateTime, Artist, Copyright) are in the JpgFromRaw (IFD0 0x002E): those are read.
     private static func readRW2(from data: Data) throws -> TIFFStructure {
         var structure = try TIFFParser.parse(data, magic: [0x0055])
         if let jpeg = jpgFromRaw(in: data, structure: structure) {
-            structure.exifIFD = jpeg.structure.exifIFD ?? structure.exifIFD
+            if var exif = jpeg.structure.exifIFD {
+                exif.remove(tagID: 0xA005) // its Interop pointer is relative to the JPEG's TIFF block, not the RW2
+                structure.exifIFD = exif
+            }
             structure.gpsIFD = jpeg.structure.gpsIFD ?? structure.gpsIFD
+            for tag in TIFFFileContainer.foreignIFD0Tags where structure.ifd0.entry(for: tag) == nil {
+                if let value = jpeg.structure.ifd0.value(for: tag) { structure.ifd0.set(tagID: tag, value: value) }
+            }
         }
         return structure
     }
 
     /// The JpgFromRaw's EXIF block: where its TIFF data sits in the RW2, and what it holds
-    private static func jpgFromRaw(in data: Data, structure: TIFFStructure) -> (range: Range<Int>, tiff: Data, structure: TIFFStructure)? {
+    private static func jpgFromRaw(in data: Data, structure: TIFFStructure) -> (jpeg: Range<Int>, range: Range<Int>, tiff: Data, structure: TIFFStructure)? {
         var reader = ByteReader(data: data, byteOrder: structure.byteOrder)
         guard (try? reader.seek(to: 4)) != nil, let ifd0 = try? reader.readUInt32(),
               let jpeg = (try? IFDLayout(in: data, at: Int(ifd0), byteOrder: structure.byteOrder))?.values[0x002E],
@@ -211,15 +218,15 @@ public struct RAWContainer {
                data[(data.startIndex + i + 4)..<(data.startIndex + i + 9)] == Data("Exif\0".utf8) {
                 let tiff = Data(data[(data.startIndex + i + 10)..<(data.startIndex + i + 2 + length)])
                 guard let parsed = try? TIFFParser.parse(tiff) else { return nil }
-                return ((i + 10)..<(i + 2 + length), tiff, parsed)
+                return (jpeg, (i + 10)..<(i + 2 + length), tiff, parsed)
             }
             i += 2 + length
         }
         return nil
     }
 
-    /// EXIF and GPS edits go into the JpgFromRaw, rewritten in place at its length so nothing in the RW2 moves;
-    /// the RW2's own EXIF IFD follows the same edits for the tags it has. IFD0/IFD1 edits go into the RW2's IFDs.
+    /// EXIF, GPS and descriptive IFD0 edits go into the JpgFromRaw, rewritten in place at its length so nothing in
+    /// the RW2 moves; the RW2's own EXIF IFD and ISO follow the same edits. Other IFD0/IFD1 edits go into the RW2's IFDs.
     private static func writeRW2(_ structure: TIFFStructure, to data: Data) throws -> Data {
         let rw2 = try TIFFParser.parse(data, magic: [0x0055])
         guard let jpeg = jpgFromRaw(in: data, structure: rw2) else {
@@ -228,28 +235,47 @@ public struct RAWContainer {
         let merged = try readRW2(from: data)
         // From another image: only its metadata, onto this RW2 and its JpgFromRaw's MakerNote
         let structure = TIFFFileContainer.resolved(structure, onto: merged, in: data)
+        // Each IFD stays where the camera put it; one neither has goes into the JpgFromRaw
+        let exifInJPEG = jpeg.structure.exifIFD != nil || rw2.exifIFD == nil
+        let gpsInJPEG = jpeg.structure.gpsIFD != nil || rw2.gpsIFD == nil
         var embedded = jpeg.structure
-        embedded.exifIFD = structure.exifIFD
-        embedded.gpsIFD = structure.gpsIFD
+        embedded.exifIFD = exifInJPEG ? structure.exifIFD : nil
+        if let interop = jpeg.structure.exifIFD?.value(for: 0xA005) { embedded.exifIFD?.set(tagID: 0xA005, value: interop) }
+        embedded.gpsIFD = gpsInJPEG ? structure.gpsIFD : nil
+        var own = rw2
+        own.ifd0 = structure.ifd0
+        own.ifd1 = structure.ifd1
+        for tag in TIFFFileContainer.foreignIFD0Tags where rw2.ifd0.entry(for: tag) == nil {
+            own.ifd0.remove(tagID: tag) // the RW2's IFD0 has no such tag: readers look for it in the JpgFromRaw's
+            if let value = structure.ifd0.value(for: tag) { embedded.ifd0.set(tagID: tag, value: value) } else { embedded.ifd0.remove(tagID: tag) }
+        }
+
         var block = jpeg.tiff
         var relocated: Data? = nil
-        if !IFD.sameEntries(embedded.exifIFD, jpeg.structure.exifIFD) || !IFD.sameEntries(embedded.gpsIFD, jpeg.structure.gpsIFD) {
+        if !IFD.sameEntries(embedded.ifd0, jpeg.structure.ifd0) || !IFD.sameEntries(embedded.exifIFD, jpeg.structure.exifIFD)
+            || !IFD.sameEntries(embedded.gpsIFD, jpeg.structure.gpsIFD) {
             block = try TIFFSerializer.serialize(embedded, replacing: jpeg.tiff, limit: jpeg.tiff.count)
-            if block.count > jpeg.tiff.count, case .undefined(let old)? = rw2.ifd0.value(for: 0x002E) {
-                // No room in place (e.g. exiftool repacked the APP1): the JPEG grows and moves to the end of the file
-                relocated = try JPEGContainer.writeEXIF(embedded, to: old)
+            if block.count > jpeg.tiff.count {
+                // No room in place (e.g. exiftool repacked the APP1): the JPEG grows and moves to the end of the file.
+                // Its old bytes are zeroed, so they must end before the raw data (a bad count could reach into it).
+                if let raw = rw2.ifd0.value(for: 0x0118)?.uint32Value, Int(raw) < jpeg.jpeg.upperBound {
+                    throw EXIFError.writeFailed("RW2 JpgFromRaw overlaps the raw data; its EXIF can't grow")
+                }
+                relocated = try JPEGContainer.writeEXIF(embedded, to: Data(data[(data.startIndex + jpeg.jpeg.lowerBound)..<(data.startIndex + jpeg.jpeg.upperBound)]))
                 block = jpeg.tiff
             }
         }
 
-        var own = rw2
-        own.ifd0 = structure.ifd0
-        own.ifd1 = structure.ifd1
         if let jpegValue = relocated.map({ TagValue.undefined($0) }) ?? rw2.ifd0.value(for: 0x002E) {
             own.ifd0.set(tagID: 0x002E, value: jpegValue) // unchanged unless relocated: patched in place below
         }
-        own.exifIFD = rw2.exifIFD.map { applying(from: merged.exifIFD, to: structure.exifIFD, onto: $0) }
+        own.exifIFD = exifInJPEG ? rw2.exifIFD.map { applying(from: merged.exifIFD, to: structure.exifIFD, onto: $0) } : structure.exifIFD
         own.gpsIFD = rw2.gpsIFD == nil ? nil : structure.gpsIFD // GPS bodies keep GPS only in the JPEG
+        // Panasonic's own ISO tag, which exiftool and exiv2 report first
+        if let iso = structure.exifIFD?.value(for: Tag.isoSpeedRatings), iso != merged.exifIFD?.value(for: Tag.isoSpeedRatings),
+           rw2.ifd0.entry(for: 0x0017) != nil {
+            own.ifd0.set(tagID: 0x0017, value: iso)
+        }
         var result = try TIFFFileContainer.writeEXIFInternal(own, to: data, originalStructure: rw2)
         if relocated != nil || block == jpeg.tiff { return result }
         // Same length, so the APP1 segment, the JPEG and the 0x002E value keep theirs; found again in case the IFD rewrite moved it

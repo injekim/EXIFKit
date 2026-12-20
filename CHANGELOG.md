@@ -59,13 +59,16 @@ These compile unchanged but act differently:
 - HEIF: an Exif item that grows is repointed through `base_offset` where the iloc has one, so exiv2 reads
   it (libheif's layout); `base_offset` with no extent offset field no longer throws
 - HEIF with several images: the primary image's Exif item is read and written, not the first one listed
-- Writing a changed or removed GPS IFD into a TIFF-based RAW or DNG also removes the GPS from its embedded
-  preview JPEGs (Apple ProRAW keeps a copy there), in place; other edits leave previews alone
+- Writing a changed GPS IFD, or none, into a TIFF-based RAW or DNG also removes the GPS from its embedded
+  preview JPEGs and their thumbnails (Apple ProRAW keeps a copy there), in place; a preview EXIF block that
+  can't be rewritten at its length is blanked. Other edits leave previews alone
 - RAF strip zeroes the raw-data header's copies (record 0xC000) of the artist, copyright, capture time,
   time zone and body/lens serial numbers, which recent Fujifilm bodies write there
-- RW2: the EXIF IFD (ISO, exposure, MakerNote) and GPS IFD are read from the JpgFromRaw, where Panasonic
-  stores them, and edits are written there; the RW2's own EXIF IFD follows them
-- `latitude`/`longitude` return nil for out-of-range values such as Panasonic's 0xFFFFFFFF "no fix" placeholder
+- RW2: the EXIF IFD (ISO, exposure, MakerNote), GPS IFD and descriptive IFD0 tags (Software, DateTime,
+  Artist, Copyright) are read from the JpgFromRaw, where Panasonic stores them, and edits are written there
+  instead of as tags only Panasonic's parser sees; the RW2's own EXIF IFD and ISO tag (0x0017) follow them
+- `latitude`/`longitude` return nil for out-of-range values such as Panasonic's 0xFFFFFFFF "no fix" placeholder,
+  and `setGPSCoordinates` drops a "V" (measurement void) GPSStatus, which would mark the new position invalid
 
 ### Added
 

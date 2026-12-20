@@ -125,13 +125,14 @@ public struct RAFContainer {
 
         guard data.count >= 100 else { return }
         let start = number(92, 4), length = number(96, 4) // big-endian, like the rest of the RAF header
-        guard length >= 4, start <= data.count - length else { return }
-        let header = start..<start + length
+        // A header running past EOF (truncated file) is scrubbed as far as it goes
+        guard length >= 4, start < data.count - 4 else { return }
+        let header = start..<min(start + length, data.count)
 
         // Big-endian record count, then records of tag(2) size(2) data
         var record: Range<Int>? = nil
         var p = start + 4
-        for _ in 0..<min(number(start, 4), length / 4) {
+        for _ in 0..<min(number(start, 4), header.count / 4) {
             guard p + 4 <= header.upperBound else { break }
             let tag = number(p, 2), size = number(p + 2, 2)
             if tag == 0xC000 { record = p + 4..<min(p + 4 + size, header.upperBound) }
@@ -152,7 +153,9 @@ public struct RAFContainer {
                     zero(i..<i + 6)
                 }
             }
-            // DC section: text runs of 2+ bytes ending in NUL. A single text byte is a binary setting ("d" = 100).
+            // DC section: text runs of 4+ bytes ending in NUL. Its settings are little-endian int32s, so shorter
+            // runs ("d" = 100, or 0x2738 = 10040) can be numbers.
+            // shortcut: a 2-3 letter artist or copyright here is kept; parse the DC fields by offset if a body stores one.
             func section(_ marker: String, from: Int) -> Range<Int>? {
                 data.range(of: Data(marker.utf8), in: base + from..<base + record.upperBound)
             }
@@ -162,7 +165,7 @@ public struct RAFContainer {
                     guard isText(i), i == open.upperBound - base || !isText(i - 1) else { i += 1; continue }
                     var end = i + 1
                     while end < close.lowerBound - base, (0x20...0x7E).contains(data[base + end]) { end += 1 }
-                    if end - i >= 2, end < close.lowerBound - base, data[base + end] == 0 { zero(i..<end) }
+                    if end - i >= 4, end < close.lowerBound - base, data[base + end] == 0 { zero(i..<end) }
                     i = end
                 }
             }

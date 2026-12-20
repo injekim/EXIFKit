@@ -271,6 +271,8 @@ public struct TIFFStructure: Sendable {
 
         // GPS version
         gpsIFD!.set(tagID: Tag.gpsVersionID, value: .bytes([2, 3, 0, 0]))
+        // A camera's "no fix" GPSStatus (0x0009 = "V", measurement void) would mark the new position invalid
+        if gpsIFD!.value(for: 0x0009)?.stringValue == "V" { gpsIFD!.remove(tagID: 0x0009) }
     }
 
     /// Convert decimal degrees to DMS as 3 URationals

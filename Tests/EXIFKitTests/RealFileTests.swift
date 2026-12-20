@@ -30,7 +30,7 @@ final class RealFileTests: XCTestCase {
     ]
     private static let gpsSetBySetter: Set<UInt16> = [
         Tag.gpsVersionID, Tag.gpsLatitudeRef, Tag.gpsLatitude, Tag.gpsLongitudeRef,
-        Tag.gpsLongitude, Tag.gpsAltitudeRef, Tag.gpsAltitude,
+        Tag.gpsLongitude, Tag.gpsAltitudeRef, Tag.gpsAltitude, 0x0009 /* GPSStatus "V" (no fix) is dropped */,
     ]
     /// Messages of the EXIFError cases that are documented limitations, not bugs.
     private static let limitationMessages = [
@@ -265,6 +265,8 @@ final class RealFileTests: XCTestCase {
                 if let o = before.ifd0.value(for: 0x002E), let n = after.ifd0.value(for: 0x002E), o != n {
                     if o.count != n.count { problems.append("IFD0 0x2E preview changed size \(o.count) -> \(n.count)") }
                     identifying.insert(0x002E)
+                    // Its descriptive IFD0 tags (Software, ...) are read from that JPEG, whose EXIF strip blanks
+                    if format == .rw2 { identifying.formUnion([Tag.software, 0x010D, Tag.xmp, 0x4746, 0x4749]) }
                 }
                 let dropped = identifying.filter { before.ifd0.entry(for: $0) != nil && (after.ifd0.entry(for: $0) == nil || $0 == 0x002E) }
                 problems += diff(before.ifd0, after.ifd0, ignoring: Self.pointerTags.union(removed).union(dropped), label: "IFD0")

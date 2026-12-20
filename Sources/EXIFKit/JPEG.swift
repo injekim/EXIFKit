@@ -169,26 +169,34 @@ public struct JPEGContainer {
         }
     }
 
-    /// Remove the GPS IFD from the EXIF block of every JPEG embedded in `data` (RAW and DNG previews), in place:
-    /// the IFD0 table shrinks in its slot and the GPS IFD is zeroed, so no byte moves.
-    static func removeEmbeddedGPS(in data: inout Data) throws {
+    /// Remove the GPS IFD from the EXIF block of every JPEG embedded in `data` (RAW and DNG previews, and
+    /// thumbnails inside those), in place: the IFD0 table shrinks in its slot and the GPS IFD is zeroed, so no
+    /// byte moves. A block that can't be rewritten at its length (e.g. duplicated tags) is blanked, as strip does.
+    // shortcut: finds JPEGs by scanning for SOI + APPn segments, not by following the TIFF's preview pointers,
+    // so image data that happens to form a JPEG header with a GPS EXIF block would be edited; follow the pointers if that's ever seen.
+    static func removeEmbeddedGPS(in data: inout Data) {
         var from = data.startIndex
-        while let hit = data.range(of: Data([JPEGMarker.prefix, JPEGMarker.app1]), in: from..<data.endIndex) {
-            let i = hit.lowerBound
-            from = i + 1
-            guard i + 10 <= data.endIndex, data[(i + 4)..<(i + 9)] == exifHeader.prefix(5) else { continue }
-            let end = i + 2 + (Int(data[i + 2]) << 8 | Int(data[i + 3]))
-            guard end >= i + 18, end <= data.endIndex else { continue } // room for a TIFF header and an IFD
-            let block = Data(data[(i + 10)..<end])
-            guard let exif = try? TIFFParser.parse(block), exif.ifd0.entry(for: Tag.gpsIFDPointer) != nil else { continue }
-            var withoutGPS = exif
-            withoutGPS.gpsIFD = nil
-            let rewritten = try TIFFFileContainer.writeEXIFInternal(withoutGPS, to: block, originalStructure: exif, embedded: true)
-            guard rewritten.count == block.count else {
-                throw EXIFError.writeFailed("Removing GPS from an embedded preview would change its length")
+        while let soi = data.range(of: Data([JPEGMarker.prefix, 0xD8, JPEGMarker.prefix]), in: from..<data.endIndex) {
+            from = soi.lowerBound + 2 // a thumbnail nested in this JPEG's EXIF is found next
+            var i = soi.lowerBound + 2
+            while i + 4 <= data.endIndex, data[i] == JPEGMarker.prefix, (0xE0...0xEF).contains(data[i + 1]) {
+                let end = i + 2 + (Int(data[i + 2]) << 8 | Int(data[i + 3]))
+                guard end >= i + 4, end <= data.endIndex else { break }
+                defer { i = end }
+                // room for the Exif header, a TIFF header and an IFD
+                guard data[i + 1] == JPEGMarker.app1, end >= i + 18, data[(i + 4)..<(i + 9)] == exifHeader.prefix(5) else { continue }
+                let block = Data(data[(i + 10)..<end])
+                guard let exif = try? TIFFParser.parse(block), exif.ifd0.entry(for: Tag.gpsIFDPointer) != nil else { continue }
+                var withoutGPS = exif
+                withoutGPS.gpsIFD = nil
+                if let rewritten = try? TIFFFileContainer.writeEXIFInternal(withoutGPS, to: block, originalStructure: exif, embedded: true),
+                   rewritten.count == block.count {
+                    data.replaceSubrange((i + 10)..<end, with: rewritten)
+                } else {
+                    data.resetBytes(in: (i + 4)..<end)
+                    data[i + 1] = 0xFE // COM
+                }
             }
-            data.replaceSubrange((i + 10)..<end, with: rewritten)
-            from = end
         }
     }
 

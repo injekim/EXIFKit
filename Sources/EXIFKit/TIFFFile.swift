@@ -25,7 +25,7 @@ public struct TIFFFileContainer {
 
     // IFD0 tags a structure from another file may bring (plus Make/Model into a plain TIFF). The rest (image
     // layout, SubIFDs, DNG colour data, vendor tags, Orientation/resolution, which describe these pixels) stay the target's.
-    private static let foreignIFD0Tags: Set<UInt16> = [
+    static let foreignIFD0Tags: Set<UInt16> = [
         0x010D, Tag.imageDescription, Tag.software, Tag.dateTime, Tag.artist,
         0x013C, Tag.xmp, 0x4746, 0x4749, Tag.copyright, Tag.iptc, Tag.photoshop,
         0x9C9B, 0x9C9C, 0x9C9D, 0x9C9E, 0x9C9F,
