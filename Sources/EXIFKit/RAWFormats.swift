@@ -196,12 +196,16 @@ public struct RAWContainer {
                 structure.exifIFD = exif
             }
             structure.gpsIFD = jpeg.structure.gpsIFD ?? structure.gpsIFD
-            for tag in TIFFFileContainer.foreignIFD0Tags where structure.ifd0.entry(for: tag) == nil {
+            for tag in jpegIFD0Tags where structure.ifd0.entry(for: tag) == nil {
                 if let value = jpeg.structure.ifd0.value(for: tag) { structure.ifd0.set(tagID: tag, value: value) }
             }
         }
         return structure
     }
+
+    /// Descriptive IFD0 tags Panasonic writes in the JpgFromRaw. XMP, IPTC and Photoshop stay in the RW2's IFD0,
+    /// where bodies put them and readers find them (and an APP1 has no room for large ones).
+    private static let jpegIFD0Tags = TIFFFileContainer.foreignIFD0Tags.subtracting([Tag.xmp, Tag.iptc, Tag.photoshop])
 
     /// The JpgFromRaw's EXIF block: where its TIFF data sits in the RW2, and what it holds
     private static func jpgFromRaw(in data: Data, structure: TIFFStructure) -> (jpeg: Range<Int>, range: Range<Int>, tiff: Data, structure: TIFFStructure)? {
@@ -245,8 +249,9 @@ public struct RAWContainer {
         var own = rw2
         own.ifd0 = structure.ifd0
         own.ifd1 = structure.ifd1
-        for tag in TIFFFileContainer.foreignIFD0Tags where rw2.ifd0.entry(for: tag) == nil {
-            own.ifd0.remove(tagID: tag) // the RW2's IFD0 has no such tag: readers look for it in the JpgFromRaw's
+        // A tag in the JpgFromRaw, or in neither, goes there (readers look there); one in both is edited in both
+        for tag in jpegIFD0Tags where rw2.ifd0.entry(for: tag) == nil || jpeg.structure.ifd0.entry(for: tag) != nil {
+            if rw2.ifd0.entry(for: tag) == nil { own.ifd0.remove(tagID: tag) }
             if let value = structure.ifd0.value(for: tag) { embedded.ifd0.set(tagID: tag, value: value) } else { embedded.ifd0.remove(tagID: tag) }
         }
 
@@ -257,8 +262,8 @@ public struct RAWContainer {
             block = try TIFFSerializer.serialize(embedded, replacing: jpeg.tiff, limit: jpeg.tiff.count)
             if block.count > jpeg.tiff.count {
                 // No room in place (e.g. exiftool repacked the APP1): the JPEG grows and moves to the end of the file.
-                // Its old bytes are zeroed, so they must end before the raw data (a bad count could reach into it).
-                if let raw = rw2.ifd0.value(for: 0x0118)?.uint32Value, Int(raw) < jpeg.jpeg.upperBound {
+                // Its old bytes are zeroed, so they must not reach into the raw data (a bad count could).
+                if let raw = rw2.ifd0.value(for: 0x0118)?.uint32Value.map(Int.init), jpeg.jpeg.lowerBound < raw, raw < jpeg.jpeg.upperBound {
                     throw EXIFError.writeFailed("RW2 JpgFromRaw overlaps the raw data; its EXIF can't grow")
                 }
                 relocated = try JPEGContainer.writeEXIF(embedded, to: Data(data[(data.startIndex + jpeg.jpeg.lowerBound)..<(data.startIndex + jpeg.jpeg.upperBound)]))
@@ -272,9 +277,9 @@ public struct RAWContainer {
         own.exifIFD = exifInJPEG ? rw2.exifIFD.map { applying(from: merged.exifIFD, to: structure.exifIFD, onto: $0) } : structure.exifIFD
         own.gpsIFD = rw2.gpsIFD == nil ? nil : structure.gpsIFD // GPS bodies keep GPS only in the JPEG
         // Panasonic's own ISO tag, which exiftool and exiv2 report first
-        if let iso = structure.exifIFD?.value(for: Tag.isoSpeedRatings), iso != merged.exifIFD?.value(for: Tag.isoSpeedRatings),
-           rw2.ifd0.entry(for: 0x0017) != nil {
-            own.ifd0.set(tagID: 0x0017, value: iso)
+        let iso = structure.exifIFD?.value(for: Tag.isoSpeedRatings)
+        if iso != merged.exifIFD?.value(for: Tag.isoSpeedRatings), rw2.ifd0.entry(for: 0x0017) != nil {
+            if let iso { own.ifd0.set(tagID: 0x0017, value: iso) } else { own.ifd0.remove(tagID: 0x0017) }
         }
         var result = try TIFFFileContainer.writeEXIFInternal(own, to: data, originalStructure: rw2)
         if relocated != nil || block == jpeg.tiff { return result }

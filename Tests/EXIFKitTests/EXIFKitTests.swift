@@ -2049,6 +2049,32 @@ final class EXIFKitTests: XCTestCase {
         XCTAssertEqual(data, bytes)
     }
 
+    /// A second GPS pointer that survives the rewrite: the block is blanked
+    func testPreviewWithDuplicatedGPSPointerIsBlanked() throws {
+        var preview = TIFFStructure(byteOrder: .littleEndian)
+        preview.ifd0.set(tagID: Tag.make, value: .ascii("Apple"))
+        preview.ifd0.set(tagID: Tag.model, value: .ascii("iPhone"))
+        try preview.setGPSCoordinates(latitude: 37.3, longitude: -122.0)
+        var exif = TIFFSerializer.serialize(preview)
+        let make = exif.range(of: Data([0x0F, 0x01, 0x02, 0x00]))!
+        let gps = exif.range(of: Data([0x25, 0x88, 0x04, 0x00]))!
+        exif.replaceSubrange(make.lowerBound..<make.lowerBound + 12, with: exif[gps.lowerBound..<gps.lowerBound + 12])
+        var data = buildJPEG(exif: exif)
+        let before = data.count
+        JPEGContainer.removeEmbeddedGPS(in: &data)
+        XCTAssertEqual(data.count, before)
+        XCTAssertThrowsError(try JPEGContainer.readEXIF(from: data))
+    }
+
+    /// Chained SOI/APPn segments are walked once, not once per SOI
+    func testPreviewGPSScanIsLinear() {
+        var data = Data([0xFF, 0xD8])
+        for _ in 0..<100_000 { data.append(contentsOf: [0xFF, 0xE0, 0x00, 0x04, 0xFF, 0xD8]) }
+        let start = Date()
+        JPEGContainer.removeEmbeddedGPS(in: &data)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2)
+    }
+
     func testPreviewGPSRemovalSurvivesMalformedSegments() throws {
         for tail: [UInt8] in [[0xFF, 0xE1, 0x00, 0x00, 0x45, 0x78, 0x69, 0x66, 0x00, 0x00],
                               [0xFF, 0xE1, 0x00, 0x09, 0x45, 0x78, 0x69, 0x66, 0x00, 0x00, 0x49, 0x49],
@@ -2183,10 +2209,56 @@ final class EXIFKitTests: XCTestCase {
 
     /// A JpgFromRaw whose bytes reach the raw data isn't moved: moving zeroes its old bytes
     func testRW2JpgFromRawOverlappingRawDataIsNotRelocated() throws {
-        let rw2 = try buildRW2(slack: 0, rawOffset: 16)
+        var rw2 = try buildRW2(slack: 0, rawOffset: 1)
+        // RawDataOffset inside the JPEG (a bad JpgFromRaw count)
+        let entry = rw2.range(of: Data([0x18, 0x01, 0x04, 0x00, 0x01, 0, 0, 0, 0x01, 0, 0, 0]))!
+        let inside = UInt32(rw2.range(of: Data([0xFF, 0xD8, 0xFF]))!.lowerBound + 100)
+        rw2.replaceSubrange(entry.upperBound - 4..<entry.upperBound, with: withUnsafeBytes(of: inside.littleEndian) { Data($0) })
         var structure = try EXIFKit.read(from: rw2)
         structure.exifIFD!.set(tagID: Tag.userComment, value: .undefined(Data(count: 8) + Data(repeating: 0x41, count: 300)))
         XCTAssertThrowsError(try EXIFKit.write(structure, to: rw2))
+    }
+
+    /// A relocated JpgFromRaw sits after the raw data: later growing edits relocate it again
+    func testRW2RelocatesAgainAfterRelocation() throws {
+        let rw2 = try buildRW2(slack: 0, rawOffset: 8)
+        var structure = try EXIFKit.read(from: rw2)
+        structure.exifIFD!.set(tagID: Tag.userComment, value: .undefined(Data(count: 8) + Data(repeating: 0x41, count: 300)))
+        let once = try EXIFKit.write(structure, to: rw2)
+        var again = try EXIFKit.read(from: once)
+        again.exifIFD!.set(tagID: Tag.userComment, value: .undefined(Data(count: 8) + Data(repeating: 0x42, count: 600)))
+        XCTAssertEqual(try EXIFKit.read(from: EXIFKit.write(again, to: once)).exifIFD?.value(for: Tag.userComment)?.count, 608)
+    }
+
+    /// A descriptive tag in both IFD0s is edited and removed in both; XMP stays in the RW2's own IFD0
+    func testRW2TagsInBothIFD0sAndXMP() throws {
+        let rw2 = try buildRW2()
+        var structure = try EXIFKit.read(from: rw2)
+        structure.ifd0.set(tagID: Tag.artist, value: .ascii("Both Copies"))
+        // Put Artist into the RW2's own IFD0 too, as GH6 bodies do
+        var both = try TIFFParser.parse(rw2, magic: [0x0055])
+        both.ifd0.set(tagID: Tag.artist, value: .ascii("Camera Owner"))
+        let twoCopies = try TIFFFileContainer.writeEXIFInternal(both, to: rw2, originalStructure: TIFFParser.parse(rw2, magic: [0x0055]))
+        let edited = try EXIFKit.write(structure, to: twoCopies)
+        XCTAssertEqual(try jpgFromRawEXIF(in: edited).ifd0.value(for: Tag.artist)?.stringValue, "Both Copies")
+        XCTAssertEqual(try TIFFParser.parse(edited, magic: [0x0055]).ifd0.value(for: Tag.artist)?.stringValue, "Both Copies")
+        structure.ifd0.remove(tagID: Tag.artist)
+        let removed = try EXIFKit.write(structure, to: twoCopies)
+        XCTAssertNil(try EXIFKit.read(from: removed).ifd0.entry(for: Tag.artist))
+        XCTAssertNil(try jpgFromRawEXIF(in: removed).ifd0.entry(for: Tag.artist))
+
+        var xmp = try EXIFKit.read(from: rw2)
+        xmp.ifd0.set(tagID: Tag.xmp, value: .undefined(Data("<x:xmpmeta/>".utf8)))
+        let withXMP = try EXIFKit.write(xmp, to: rw2)
+        XCTAssertNotNil(try TIFFParser.parse(withXMP, magic: [0x0055]).ifd0.entry(for: Tag.xmp))
+        XCTAssertNil(try jpgFromRawEXIF(in: withXMP).ifd0.entry(for: Tag.xmp))
+    }
+
+    func testRW2ISORemovalRemovesPanasonicISO() throws {
+        let rw2 = try buildRW2()
+        var structure = try EXIFKit.read(from: rw2)
+        structure.exifIFD!.remove(tagID: Tag.isoSpeedRatings)
+        XCTAssertNil(try TIFFParser.parse(EXIFKit.write(structure, to: rw2), magic: [0x0055]).ifd0.entry(for: 0x0017))
     }
 
     func testRW2FallsBackOnMalformedJpgFromRaw() throws {
