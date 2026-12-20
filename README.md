@@ -231,7 +231,7 @@ Later fixes, and the source-breaking change to `setGPSCoordinates` (it now `thro
 - **Byte-order-dependent blobs** — Writing a structure into a TIFF or RAW of the other byte order converts typed values and IPTC, but not UNDEFINED values that hold multi-byte data (a UNICODE UserComment, OECF, DeviceSettingDescription)
 - **JPEG MPF secondary images** — Images after the primary one (MPF) aren't read or written; strip zeroes their metadata
 - **RAW strip keeps MakerNotes** — see [Stripping EXIF](#stripping-exif)
-- **Edits to preview JPEGs** — In TIFF-based RAW/DNG files (e.g. Apple ProRAW), writing a changed GPS IFD, or none, removes the GPS IFD from embedded preview JPEGs, not updated (a preview has no room to grow); a preview EXIF block that can't be rewritten at its length is blanked. GPS in a preview's XMP stays, and other edits reach the main EXIF only, as do all edits to JPEG MPF secondaries and CR3 previews. `strip` clears previews
+- **Edits to preview JPEGs** — In TIFF-based RAW/DNG files (e.g. Apple ProRAW), writing a changed GPS IFD, or none, removes (rather than updates) the GPS IFD in embedded preview JPEGs, as a preview has no room to grow; a preview EXIF block that can't be rewritten at its length is blanked. GPS in a preview's XMP stays, and other edits reach the main EXIF only, as do all edits to JPEG MPF secondaries and CR3 previews. `strip` clears previews
 
 ## License
 
