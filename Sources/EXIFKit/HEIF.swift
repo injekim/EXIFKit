@@ -212,7 +212,7 @@ public struct HEIFContainer {
     private struct ExifItemLocation {
         let item: ItemLocations.Item
         let extent: ItemLocations.Extent
-        let fieldSizes: (offset: Int, length: Int)
+        let fieldSizes: (offset: Int, length: Int, base: Int)
         let offset: Int
         let length: Int
     }
@@ -240,7 +240,7 @@ public struct HEIFContainer {
         return ExifItemLocation(
             item: item,
             extent: extent,
-            fieldSizes: (locations.offsetSize, locations.lengthSize),
+            fieldSizes: (locations.offsetSize, locations.lengthSize, locations.baseOffsetSize),
             offset: range.lowerBound,
             length: range.count
         )
@@ -325,9 +325,19 @@ public struct HEIFContainer {
             data.replaceSubrange(start..<start + size, with: writer.data)
         }
 
-        // Extent offsets are relative to the item's base_offset
-        try write(newOffset - location.item.baseOffset, size: location.fieldSizes.offset,
-                  at: location.extent.offsetFieldPosition)
+        let fitsBase = location.fieldSizes.base == 8 || (location.fieldSizes.base == 4 && newOffset <= UInt32.max)
+        if fitsBase && location.item.extents.count == 1 {
+            // The new location goes in base_offset with a 0 extent offset, as libheif writes it:
+            // exiv2 reads such items from base_offset alone
+            try write(newOffset, size: location.fieldSizes.base, at: location.item.baseOffsetFieldPosition)
+            if location.fieldSizes.offset > 0 {
+                try write(0, size: location.fieldSizes.offset, at: location.extent.offsetFieldPosition)
+            }
+        } else {
+            // Extent offsets are relative to the item's base_offset
+            try write(newOffset - location.item.baseOffset, size: location.fieldSizes.offset,
+                      at: location.extent.offsetFieldPosition)
+        }
         try write(newLength, size: location.fieldSizes.length, at: location.extent.lengthFieldPosition)
     }
 }

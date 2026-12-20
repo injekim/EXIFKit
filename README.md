@@ -182,7 +182,7 @@ The library is layered: container parsers find TIFF data within each format, the
 |--------|----------|
 | JPEG / PNG / HEIF | The existing EXIF block is rewritten in place, as for TIFF files below, so the MakerNote keeps its offset (Canon, Sony, Panasonic and others store offsets inside it relative to the TIFF header). A block from elsewhere, or a new one, is serialized from scratch. |
 | PNG | eXIf chunk replace or insert before IDAT; other chunks copied byte for byte |
-| TIFF/DNG/RAW | Unchanged values keep their bytes; IFD tables are rewritten in their original slot when they fit, else appended with pointers patched. Bytes no longer referenced are zeroed. Image data offsets never touched. |
+| TIFF/DNG/RAW | Unchanged values keep their bytes; IFD tables are rewritten in their original slot when they fit, else appended with pointers patched. Bytes no longer referenced are zeroed. Image data offsets never touched. Always written in the file's own byte order. A structure from another image, or built fresh, brings only its metadata: IFD0's descriptive tags (DocumentName, ImageDescription, Software, DateTime, Artist, HostComputer, Copyright, XMP, IPTC, Photoshop, Rating, XP tags; any it lacks are removed, the file's XMP and IPTC included), Make/Model only into a plain TIFF with no MakerNote, and its EXIF and GPS IFDs, which replace the file's. The file keeps the rest of IFD0 (image layout, Orientation, SubIFDs, DNG tags; Make/Model in a RAW, DNG or TIFF with a MakerNote, as decoders pick their decoder and MakerNote parser from them), IFD1, and its MakerNote, CFAPattern and Interop IFD. A structure counts as from the same image when it was read from these image bytes, even before an earlier write. |
 | CR3 | Full ISOBMFF box tree rebuild with recalculated sizes |
 | HEIF/HEIC | In-place replacement when data fits; append + iloc offset update otherwise |
 | RAF | Modify embedded JPEG preview, recalculate header offsets if size changes |
@@ -224,9 +224,10 @@ Later fixes, and the source-breaking change to `setGPSCoordinates` (it now `thro
 - **No XMP or IPTC** — Only TIFF/IFD-based EXIF is parsed
 - **No ICC profile parsing** — Preserved as opaque data
 - **MakerNote is opaque** — Preserved as raw bytes, not decoded
-- **HEIF multi-image** — Only the primary image's EXIF is extracted
+- **HEIF multi-image** — Only the primary image's EXIF is read and written; an Exif item stored in several extents isn't read
 - **Adding EXIF where there was none** — HEIF needs an existing Exif item and CR3 existing CMT boxes; neither is created
-- **MakerNotes copied between files** — Writing a structure read from another file serializes a fresh block, so an offset-based MakerNote from that file won't stay valid
+- **MakerNotes copied between files** — Writing a structure read from another file into a JPEG, PNG or HEIF serializes a fresh block, so an offset-based MakerNote from that file won't stay valid. TIFF, DNG and TIFF-based RAW targets keep their own MakerNote instead (see [Write Strategies](#write-strategies)); RAF and CR3 targets take the whole structure, so a foreign one replaces a RAF's Make/Model and MakerNote, which decoders need
+- **Byte-order-dependent blobs** — Writing a structure into a TIFF or RAW of the other byte order converts typed values and IPTC, but not UNDEFINED values that hold multi-byte data (a UNICODE UserComment, OECF, DeviceSettingDescription)
 - **JPEG MPF secondary images** — Images after the primary one (MPF) aren't read or written; strip zeroes their metadata
 - **RW2 EXIF IFD** — Panasonic stores the EXIF IFD (ISO, exposure) inside the embedded JpgFromRaw, which isn't read; IFD0 tags are
 - **RAW strip keeps MakerNotes** — see [Stripping EXIF](#stripping-exif)
