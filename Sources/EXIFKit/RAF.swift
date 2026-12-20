@@ -159,13 +159,15 @@ public struct RAFContainer {
             func section(_ marker: String, from: Int) -> Range<Int>? {
                 data.range(of: Data(marker.utf8), in: base + from..<base + record.upperBound)
             }
-            if let open = section("DCTS", from: record.lowerBound), let close = section("DCNE", from: open.upperBound - base) {
+            if let open = section("DCTS", from: record.lowerBound) {
+                // No DCNE: a truncated file, scrubbed to the record's end
+                let close = section("DCNE", from: open.upperBound - base).map { $0.lowerBound - base } ?? record.upperBound
                 var i = open.upperBound - base
-                while i < close.lowerBound - base {
+                while i < close {
                     guard isText(i), i == open.upperBound - base || !isText(i - 1) else { i += 1; continue }
                     var end = i + 1
-                    while end < close.lowerBound - base, (0x20...0x7E).contains(data[base + end]) { end += 1 }
-                    if end - i >= 4, end < close.lowerBound - base, data[base + end] == 0 { zero(i..<end) }
+                    while end < close, (0x20...0x7E).contains(data[base + end]) { end += 1 }
+                    if end - i >= 4, end < close, data[base + end] == 0 { zero(i..<end) }
                     i = end
                 }
             }

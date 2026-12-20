@@ -2263,6 +2263,11 @@ final class EXIFKitTests: XCTestCase {
         for leak in ["Changed Artist", "2024:05:06", "BODY1234"] {
             XCTAssertNil(truncated.range(of: text(leak), in: header..<truncated.endIndex), leak)
         }
+        // Cut inside the DC section (no DCNE): its text is still scrubbed
+        var cut = raf.prefix(upTo: raf.range(of: text("DCNE"))!.lowerBound)
+        cut.replaceSubrange(96..<100, with: [0x7F, 0xFF, 0xFF, 0xFF])
+        RAFContainer.scrubRawDataHeader(in: &cut, values: [])
+        XCTAssertNil(cut.range(of: text("Changed Artist"), in: header..<cut.endIndex))
     }
 
     func testRAFRawDataHeaderScrubSurvivesMalformedHeaders() {
