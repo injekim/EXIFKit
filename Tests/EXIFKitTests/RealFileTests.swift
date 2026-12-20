@@ -236,7 +236,8 @@ final class RealFileTests: XCTestCase {
                     if !left.isEmpty {
                         problems.append("kept EXIF IFD still has identifying tag(s) " + left.map { "0x" + String($0, radix: 16, uppercase: true) }.joined(separator: ","))
                     }
-                    if exif.value(for: Tag.makerNote) != makerNote { problems.append("MakerNote changed by strip") }
+                    // An RW2's MakerNote is in its preview JPEG (IFD0 0x002E), whose metadata strip scrubs
+                    if exif.value(for: Tag.makerNote) != makerNote, format != .rw2 { problems.append("MakerNote changed by strip") }
                 } else {
                     problems.append("EXIF IFD still present (\(exif.entries.count) entries)")
                 }
@@ -280,7 +281,12 @@ final class RealFileTests: XCTestCase {
         if makerBefore != makerAfter {
             problems.append("MakerNote bytes changed (\(makerBefore?.count ?? 0) -> \(makerAfter?.count ?? 0) bytes)")
         }
-        let ifd0Ignored = op == "edit" ? Self.pointerTags.union(Self.editedIFD0) : Self.pointerTags
+        var ifd0Ignored = op == "edit" ? Self.pointerTags.union(Self.editedIFD0) : Self.pointerTags
+        // An RW2 keeps its EXIF and GPS IFDs in its preview JPEG (IFD0 0x002E), rewritten in place at the same size
+        if format == .rw2, let o = before.ifd0.value(for: 0x002E), let n = after.ifd0.value(for: 0x002E) {
+            if o.count != n.count { problems.append("IFD0 0x2E preview changed size \(o.count) -> \(n.count)") }
+            ifd0Ignored.insert(0x002E)
+        }
         problems += diff(before.ifd0, after.ifd0, ignoring: ifd0Ignored, label: "IFD0")
         problems += diff(before.exifIFD, after.exifIFD, ignoring: Self.pointerTags, label: "EXIF")
 

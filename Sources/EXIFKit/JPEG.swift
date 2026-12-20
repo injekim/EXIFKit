@@ -169,6 +169,29 @@ public struct JPEGContainer {
         }
     }
 
+    /// Remove the GPS IFD from the EXIF block of every JPEG embedded in `data` (RAW and DNG previews), in place:
+    /// the IFD0 table shrinks in its slot and the GPS IFD is zeroed, so no byte moves.
+    static func removeEmbeddedGPS(in data: inout Data) throws {
+        var from = data.startIndex
+        while let hit = data.range(of: Data([JPEGMarker.prefix, JPEGMarker.app1]), in: from..<data.endIndex) {
+            let i = hit.lowerBound
+            from = i + 1
+            guard i + 10 <= data.endIndex, data[(i + 4)..<(i + 9)] == exifHeader.prefix(5) else { continue }
+            let end = i + 2 + (Int(data[i + 2]) << 8 | Int(data[i + 3]))
+            guard end >= i + 18, end <= data.endIndex else { continue } // room for a TIFF header and an IFD
+            let block = Data(data[(i + 10)..<end])
+            guard let exif = try? TIFFParser.parse(block), exif.ifd0.entry(for: Tag.gpsIFDPointer) != nil else { continue }
+            var withoutGPS = exif
+            withoutGPS.gpsIFD = nil
+            let rewritten = try TIFFFileContainer.writeEXIFInternal(withoutGPS, to: block, originalStructure: exif, embedded: true)
+            guard rewritten.count == block.count else {
+                throw EXIFError.writeFailed("Removing GPS from an embedded preview would change its length")
+            }
+            data.replaceSubrange((i + 10)..<end, with: rewritten)
+            from = end
+        }
+    }
+
     // MARK: - Segment Parsing
 
     /// Parse a JPEG file into its component marker segments.

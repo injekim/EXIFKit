@@ -88,12 +88,14 @@ public struct RAFContainer {
 
     /// Strip a RAF like the other RAW formats. LibRaw reads Fujifilm's colour data from the preview
     /// JPEG's EXIF MakerNote, so that EXIF IFD stays; GPS and identifying tags go, as do the preview's
-    /// XMP/IPTC and the metadata of the MPF images after it. The RAF header and CFA directory are
-    /// left as they are: on recent bodies that directory repeats the artist, copyright, capture
-    /// time and time zone, and body and lens serial numbers.
-    /// shortcut: the CFA directory isn't scrubbed; it would need its record format and a decode check per body.
+    /// XMP/IPTC and the metadata of the MPF images after it. The raw-data header's copies of the artist,
+    /// copyright, capture time, time zone and serial numbers are zeroed (`scrubRawDataHeader`).
     public static func stripEXIF(from data: Data) throws -> Data {
         var structure = try readEXIF(from: data)
+        // The raw-data header repeats these; read before strip removes them from the EXIF
+        let identifying = ([structure.artist, structure.copyright]
+            + [0xA430, 0xA431, 0xA435].map { structure.exifIFD?.value(for: $0)?.stringValue }) // owner, body/lens serial
+            .compactMap { $0?.trimmingCharacters(in: .whitespaces.union(.controlCharacters)) }
         structure.removeIdentifyingMetadata(keepingExifIFD: true)
         var result = try writeEXIF(structure, to: data)
         JPEGContainer.scrubEmbeddedMetadata(in: &result, includingEXIF: false)
@@ -105,7 +107,78 @@ public struct RAFContainer {
             throw EXIFError.writeFailed("RAF: the preview JPEG doesn't start with its EXIF segment")
         }
         JPEGContainer.scrubEmbeddedMetadata(in: &result, from: jpegStart + 4 + (Int(result[app1 + 2]) << 8 | Int(result[app1 + 3])))
+        scrubRawDataHeader(in: &result, values: identifying)
         return result
+    }
+
+    /// Zero, in place, what the raw-data ("CFA") header repeats from the EXIF. Its record 0xC000 holds the Artist,
+    /// Copyright, capture time, UTC offset and body/lens serials, at offsets that differ between camera generations,
+    /// so they are found by pattern: dates, UTC offsets, copies of `values`, and on sectioned bodies (2017+) every
+    /// text run in the DC section, where an Artist/Copyright changed after capture still sits. LibRaw reads only
+    /// the header's binary fields, none of these.
+    static func scrubRawDataHeader(in data: inout Data, values: [String]) {
+        let base = data.startIndex
+        func number(_ at: Int, _ size: Int) -> Int { (0..<size).reduce(0) { $0 << 8 | Int(data[base + at + $1]) } }
+        func isDigit(_ i: Int) -> Bool { (0x30...0x39).contains(data[base + i]) }
+        func isText(_ i: Int) -> Bool { (0x21...0x7E).contains(data[base + i]) }
+        func zero(_ range: Range<Int>) { data.resetBytes(in: base + range.lowerBound..<base + range.upperBound) }
+
+        guard data.count >= 100 else { return }
+        let start = number(92, 4), length = number(96, 4) // big-endian, like the rest of the RAF header
+        guard length >= 4, start <= data.count - length else { return }
+        let header = start..<start + length
+
+        // Big-endian record count, then records of tag(2) size(2) data
+        var record: Range<Int>? = nil
+        var p = start + 4
+        for _ in 0..<min(number(start, 4), length / 4) {
+            guard p + 4 <= header.upperBound else { break }
+            let tag = number(p, 2), size = number(p + 2, 2)
+            if tag == 0xC000 { record = p + 4..<min(p + 4 + size, header.upperBound) }
+            p += 4 + size
+        }
+
+        if let record {
+            for i in record {
+                // "YYYY:MM:DD HH:MM:SS" followed by NUL
+                if i + 20 <= record.upperBound, data[base + i + 19] == 0,
+                   zip(0..<19, "dddd:dd:dd dd:dd:dd".utf8).allSatisfy({ $1 == UInt8(ascii: "d") ? isDigit(i + $0) : data[base + i + $0] == $1 }) {
+                    zero(i..<i + 19)
+                }
+                // "+HH:MM" / "-HH:MM" followed by NUL, not inside a longer number
+                if i + 7 <= record.upperBound, data[base + i] == UInt8(ascii: "+") || data[base + i] == UInt8(ascii: "-"),
+                   data[base + i + 3] == UInt8(ascii: ":"), data[base + i + 6] == 0, [1, 2, 4, 5].allSatisfy({ isDigit(i + $0) }),
+                   i == record.lowerBound || !isDigit(i - 1) {
+                    zero(i..<i + 6)
+                }
+            }
+            // DC section: text runs of 2+ bytes ending in NUL. A single text byte is a binary setting ("d" = 100).
+            func section(_ marker: String, from: Int) -> Range<Int>? {
+                data.range(of: Data(marker.utf8), in: base + from..<base + record.upperBound)
+            }
+            if let open = section("DCTS", from: record.lowerBound), let close = section("DCNE", from: open.upperBound - base) {
+                var i = open.upperBound - base
+                while i < close.lowerBound - base {
+                    guard isText(i), i == open.upperBound - base || !isText(i - 1) else { i += 1; continue }
+                    var end = i + 1
+                    while end < close.lowerBound - base, (0x20...0x7E).contains(data[base + end]) { end += 1 }
+                    if end - i >= 2, end < close.lowerBound - base, data[base + end] == 0 { zero(i..<end) }
+                    i = end
+                }
+            }
+        }
+
+        // Copies of the EXIF's identifying values anywhere in the header, as whole NUL-terminated strings
+        for value in values where value.utf8.count >= 4 {
+            var from = base + header.lowerBound
+            while let match = data.range(of: Data(value.utf8), in: from..<base + header.upperBound) {
+                from = match.upperBound
+                let m = match.lowerBound - base..<match.upperBound - base
+                if m.upperBound < header.upperBound, data[base + m.upperBound] == 0, m.lowerBound == header.lowerBound || !isText(m.lowerBound - 1) {
+                    zero(m)
+                }
+            }
+        }
     }
 
     // MARK: - Helpers

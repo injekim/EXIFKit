@@ -1955,4 +1955,227 @@ final class EXIFKitTests: XCTestCase {
         XCTAssertNotNil(written.range(of: iptc))
         XCTAssertEqual(try EXIFKit.read(from: written, format: .nef).ifd0.value(for: Tag.iptc), .undefined(iptc))
     }
+
+    // MARK: - GPS edits reach preview JPEGs
+
+    /// A DNG-like TIFF with GPS whose preview JPEG (IFD0 0xC000) carries its own copy of the GPS IFD
+    private func buildTIFFWithGPSPreview() throws -> Data {
+        var preview = TIFFStructure(byteOrder: .littleEndian)
+        preview.ifd0.set(tagID: Tag.make, value: .ascii("Apple"))
+        try preview.setGPSCoordinates(latitude: 37.3, longitude: -122.0)
+        var structure = TIFFStructure(byteOrder: .littleEndian)
+        structure.ifd0.set(tagID: Tag.make, value: .ascii("Apple"))
+        structure.ifd0.set(tagID: 0xC000, value: .undefined(buildJPEG(exif: TIFFSerializer.serialize(preview))))
+        try structure.setGPSCoordinates(latitude: 37.3, longitude: -122.0)
+        return TIFFSerializer.serialize(structure)
+    }
+
+    private func previewEXIF(in tiff: Data) throws -> TIFFStructure {
+        guard case .undefined(let jpeg)? = try EXIFKit.read(from: tiff).ifd0.value(for: 0xC000) else {
+            throw EXIFError.tagNotFound(0xC000)
+        }
+        return try JPEGContainer.readEXIF(from: jpeg)
+    }
+
+    func testGPSChangeRemovesPreviewGPS() throws {
+        let tiff = try buildTIFFWithGPSPreview()
+        for format: ImageFormat in [.tiff, .dng] {
+            // Other edits, or none, leave the preview alone
+            var structure = try EXIFKit.read(from: tiff, format: format)
+            XCTAssertNotNil(try previewEXIF(in: EXIFKit.write(structure, to: tiff, format: format)).latitude)
+            structure.ifd0.set(tagID: Tag.artist, value: .ascii("me"))
+            XCTAssertNotNil(try previewEXIF(in: EXIFKit.write(structure, to: tiff, format: format)).latitude)
+
+            // Removing GPS removes the preview's copy too, without moving anything
+            structure.gpsIFD = nil
+            let removed = try EXIFKit.write(structure, to: tiff, format: format)
+            XCTAssertNil(try previewEXIF(in: removed).gpsIFD, "\(format)")
+            XCTAssertEqual(try previewEXIF(in: removed).make, "Apple")
+            XCTAssertNil(try EXIFKit.read(from: removed).latitude)
+
+            // A new position: the preview's old one goes rather than staying behind
+            try structure.setGPSCoordinates(latitude: 1, longitude: 2)
+            let moved = try EXIFKit.write(structure, to: tiff, format: format)
+            XCTAssertNil(try previewEXIF(in: moved).gpsIFD, "\(format)")
+            XCTAssertEqual(try EXIFKit.read(from: moved).latitude ?? 0, 1, accuracy: 1e-6)
+        }
+    }
+
+    func testPreviewGPSRemovalSurvivesMalformedSegments() throws {
+        for bytes: [UInt8] in [[0xFF, 0xE1, 0x00, 0x00, 0x45, 0x78, 0x69, 0x66, 0x00, 0x00],
+                               [0xFF, 0xE1, 0x00, 0x09, 0x45, 0x78, 0x69, 0x66, 0x00, 0x00, 0x49, 0x49],
+                               [0xFF, 0xE1, 0xFF, 0xFF, 0x45, 0x78, 0x69, 0x66, 0x00, 0x00, 0x49, 0x49, 0x2A, 0x00]] {
+            var data = Data(bytes)
+            try JPEGContainer.removeEmbeddedGPS(in: &data)
+            XCTAssertEqual(data, Data(bytes))
+        }
+    }
+
+    func testGPSPlaceholderIsNotAPosition() {
+        var structure = TIFFStructure(byteOrder: .littleEndian)
+        structure.gpsIFD = IFD()
+        let noFix = TagValue.rationals(Array(repeating: URational(numerator: 0xFFFF_FFFF, denominator: 1), count: 3))
+        structure.gpsIFD!.set(tagID: Tag.gpsLatitudeRef, value: .ascii("N"))
+        structure.gpsIFD!.set(tagID: Tag.gpsLatitude, value: noFix)
+        structure.gpsIFD!.set(tagID: Tag.gpsLongitudeRef, value: .ascii("E"))
+        structure.gpsIFD!.set(tagID: Tag.gpsLongitude, value: noFix)
+        XCTAssertNil(structure.latitude)
+        XCTAssertNil(structure.longitude)
+    }
+
+    // MARK: - RW2: EXIF and GPS in the JpgFromRaw
+
+    /// A Panasonic-style RW2: magic 0x55, a small EXIF IFD of its own, and the camera's full EXIF (with a
+    /// MakerNote) and GPS IFDs in the JpgFromRaw (IFD0 0x002E), whose APP1 has `slack` bytes after its IFDs
+    private func buildRW2(slack: Int = 512, jpegPrefix: Data = Data()) throws -> Data {
+        var embedded = TIFFStructure(byteOrder: .littleEndian)
+        embedded.ifd0.set(tagID: Tag.make, value: .ascii("Panasonic"))
+        embedded.exifIFD = IFD()
+        embedded.exifIFD!.set(tagID: Tag.isoSpeedRatings, value: .short(200))
+        embedded.exifIFD!.set(tagID: Tag.exposureTime, value: .rational(URational(numerator: 1, denominator: 250)))
+        embedded.exifIFD!.set(tagID: Tag.makerNote, value: .undefined(Data("Panasonic\0\0\0white-balance".utf8)))
+        try embedded.setGPSCoordinates(latitude: 10, longitude: 20)
+        let jpeg = buildJPEG(exif: TIFFSerializer.serialize(embedded) + Data(count: slack))
+        var structure = TIFFStructure(byteOrder: .littleEndian)
+        structure.ifd0.set(tagID: Tag.make, value: .ascii("Panasonic"))
+        structure.ifd0.set(tagID: 0x002E, value: .undefined(Data([0xFF, 0xD8]) + jpegPrefix + jpeg.dropFirst(2)))
+        structure.exifIFD = IFD()
+        structure.exifIFD!.set(tagID: Tag.isoSpeedRatings, value: .short(200))
+        var data = TIFFSerializer.serialize(structure)
+        data[2] = 0x55
+        return data
+    }
+
+    private func jpgFromRawEXIF(in rw2: Data) throws -> TIFFStructure {
+        guard case .undefined(let jpeg)? = try EXIFKit.read(from: rw2, format: .rw2).ifd0.value(for: 0x002E) else {
+            throw EXIFError.tagNotFound(0x002E)
+        }
+        return try JPEGContainer.readEXIF(from: jpeg)
+    }
+
+    func testRW2ReadsAndWritesJpgFromRawEXIF() throws {
+        let rw2 = try buildRW2()
+        var structure = try EXIFKit.read(from: rw2)
+        XCTAssertEqual(structure.exifIFD?.value(for: Tag.exposureTime), .rational(URational(numerator: 1, denominator: 250)))
+        XCTAssertNotNil(structure.exifIFD?.entry(for: Tag.makerNote))
+        XCTAssertEqual(structure.latitude ?? 0, 10, accuracy: 1e-6)
+
+        try structure.setGPSCoordinates(latitude: 30, longitude: 40)
+        structure.exifIFD!.set(tagID: Tag.isoSpeedRatings, value: .short(400))
+        let written = try EXIFKit.write(structure, to: rw2)
+        XCTAssertEqual(written.count, rw2.count) // the JPEG's slack took the growth: nothing moved
+        let reread = try EXIFKit.read(from: written)
+        XCTAssertEqual(reread.latitude ?? 0, 30, accuracy: 1e-6)
+        XCTAssertEqual(reread.iso, 400)
+        XCTAssertEqual(try jpgFromRawEXIF(in: written).exifIFD?.value(for: Tag.makerNote),
+                       structure.exifIFD?.value(for: Tag.makerNote))
+        // The RW2's own EXIF IFD follows the edit for the tags it has
+        let own = try TIFFParser.parse(written, magic: [0x0055])
+        XCTAssertEqual(own.iso, 400)
+        XCTAssertNil(own.exifIFD?.entry(for: Tag.exposureTime))
+
+        structure.gpsIFD = nil
+        let removed = try EXIFKit.write(structure, to: rw2)
+        XCTAssertNil(try EXIFKit.read(from: removed).gpsIFD)
+        XCTAssertNil(try jpgFromRawEXIF(in: removed).gpsIFD)
+
+        // No change to the EXIF/GPS IFDs: the JpgFromRaw stays byte for byte
+        XCTAssertEqual(try EXIFKit.write(EXIFKit.read(from: rw2), to: rw2), rw2)
+    }
+
+    /// exiftool repacks the JpgFromRaw's APP1 tight: an edit that grows moves the JPEG to the end of the file
+    func testRW2WithoutSlackRelocatesJpgFromRaw() throws {
+        let rw2 = try buildRW2(slack: 0)
+        var structure = try EXIFKit.read(from: rw2)
+        structure.exifIFD!.set(tagID: Tag.userComment, value: .undefined(Data(count: 8) + Data(repeating: 0x41, count: 300)))
+        let written = try EXIFKit.write(structure, to: rw2)
+        XCTAssertGreaterThan(written.count, rw2.count)
+        XCTAssertEqual(try EXIFKit.read(from: written).exifIFD?.value(for: Tag.userComment)?.count, 308)
+        XCTAssertEqual(try jpgFromRawEXIF(in: written).exifIFD?.value(for: Tag.makerNote),
+                       structure.exifIFD?.value(for: Tag.makerNote))
+    }
+
+    func testRW2FallsBackOnMalformedJpgFromRaw() throws {
+        // A zero-length segment before the APP1: the JpgFromRaw can't be walked, so the RW2's own EXIF is used
+        let rw2 = try buildRW2(jpegPrefix: Data([0xFF, 0xE0, 0x00, 0x00]))
+        let structure = try EXIFKit.read(from: rw2)
+        XCTAssertEqual(structure.iso, 200)
+        XCTAssertNil(structure.exifIFD?.entry(for: Tag.exposureTime))
+    }
+
+    func testForeignStructureIntoRW2KeepsItsMakeAndMakerNote() throws {
+        let rw2 = try buildRW2()
+        var foreign = TIFFStructure(byteOrder: .bigEndian)
+        foreign.ifd0.set(tagID: Tag.make, value: .ascii("Canon"))
+        foreign.ifd0.set(tagID: Tag.artist, value: .ascii("new-owner"))
+        let reread = try EXIFKit.read(from: EXIFKit.write(foreign, to: rw2))
+        XCTAssertEqual(reread.make, "Panasonic")
+        XCTAssertEqual(reread.ifd0.value(for: Tag.artist)?.stringValue, "new-owner")
+        XCTAssertNotNil(reread.exifIFD?.entry(for: Tag.makerNote))
+        XCTAssertNil(reread.gpsIFD)
+    }
+
+    // MARK: - RAF raw-data header
+
+    /// A minimal RAF: header, a preview JPEG whose EXIF has `artist` and a body serial, and a raw-data header
+    /// with a dimensions record (0x100) and record 0xC000 holding `record`
+    private func buildRAF(record: Data, artist: String = "Exif Artist") -> Data {
+        var exif = TIFFStructure(byteOrder: .bigEndian)
+        exif.ifd0.set(tagID: Tag.artist, value: .ascii(artist))
+        exif.exifIFD = IFD()
+        exif.exifIFD!.set(tagID: 0xA431, value: .ascii("BODY1234"))
+        let jpeg = buildJPEG(exif: TIFFSerializer.serialize(exif))
+        var header = ByteWriter(byteOrder: .bigEndian)
+        header.writeUInt32(2)
+        header.writeUInt16(0x100); header.writeUInt16(4); header.writeUInt32(0x0FA0_0BB8)
+        header.writeUInt16(0xC000); header.writeUInt16(UInt16(record.count)); header.writeBytes(record)
+        let headerSize = 160
+        var offsets = ByteWriter(byteOrder: .bigEndian)
+        for value in [headerSize, jpeg.count, headerSize + jpeg.count, header.data.count, headerSize + jpeg.count + header.data.count, 16] {
+            offsets.writeUInt32(UInt32(value))
+        }
+        var raf = Data("FUJIFILMCCD-RAW ".utf8) + Data(count: 84 - 16) + offsets.data
+        raf += Data(count: headerSize - raf.count)
+        return raf + jpeg + header.data + Data(repeating: 0x55, count: 16)
+    }
+
+    func testRAFStripScrubsRawDataHeader() throws {
+        func text(_ s: String) -> Data { Data(s.utf8) }
+        let parts: [Data] = [
+            text("WRTS"), Data([1, 2, 3, 0x64, 0]), text("WRNE"),
+            text("DCTS"), Data([0, 0x64, 0, 0x23, 0]), text("DSCF"), Data([0, 0, 0]), text("Changed Artist"), Data(count: 8), text("DCNE"),
+            text("RDTS"), Data([1]), text("2024:05:06 07:08:09"), Data([0, 2]), text("+09:00"), Data([0, 3]),
+            text("BODY1234"), Data([0, 4]), text("Exif Artist"), Data([0]), text("RDNE"),
+        ]
+        let record = parts.reduce(Data(), +)
+        let raf = buildRAF(record: record)
+        let stripped = try EXIFKit.strip(from: raf)
+
+        for leak in ["Changed Artist", "2024:05:06", "+09:00", "BODY1234", "Exif Artist", "DSCF"] {
+            XCTAssertNil(stripped.range(of: text(leak)), leak)
+        }
+        // Single bytes in DC are binary settings; markers, the WR section and other records stay
+        for kept in [Data([0, 0x64, 0, 0x23, 0]), Data([1, 2, 3, 0x64, 0]), text("DCTS"), text("RDNE"),
+                     Data([0x01, 0x00, 0x00, 0x04, 0x0F, 0xA0, 0x0B, 0xB8])] {
+            XCTAssertNotNil(stripped.range(of: kept), "\(Array(kept))")
+        }
+        XCTAssertEqual(stripped.count, raf.count)
+    }
+
+    func testRAFRawDataHeaderScrubSurvivesMalformedHeaders() {
+        let raf = buildRAF(record: Data("DCTS\0ab\0DCNE".utf8))
+        // Header fields at 92/96: offset past EOF, length past EOF, length shorter than the records
+        for patch: (at: Int, bytes: [UInt8]) in [(92, [0xFF, 0xFF, 0xFF, 0xF0]), (96, [0xFF, 0xFF, 0xFF, 0xFF]), (96, [0, 0, 0, 2])] {
+            var data = raf
+            data.replaceSubrange(patch.at..<patch.at + 4, with: patch.bytes)
+            RAFContainer.scrubRawDataHeader(in: &data, values: ["abcd"])
+        }
+        var data = raf
+        // A record count and record size far past the header's end
+        let headerOffset = Int(raf[92]) << 24 | Int(raf[93]) << 16 | Int(raf[94]) << 8 | Int(raf[95])
+        data.replaceSubrange(headerOffset..<headerOffset + 4, with: [0xFF, 0xFF, 0xFF, 0xFF])
+        data.replaceSubrange(headerOffset + 14..<headerOffset + 16, with: [0xFF, 0xFF])
+        RAFContainer.scrubRawDataHeader(in: &data, values: [])
+        XCTAssertNotNil(data.range(of: Data("FUJIFILMCCD-RAW ".utf8)))
+    }
 }

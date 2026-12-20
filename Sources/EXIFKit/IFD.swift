@@ -85,6 +85,14 @@ public struct IFD: Sendable {
         }
     }
 
+    /// Whether two IFDs hold the same tags and values, in any order (both nil counts as the same)
+    static func sameEntries(_ a: IFD?, _ b: IFD?) -> Bool {
+        func values(_ ifd: IFD?) -> [UInt16: TagValue]? {
+            ifd.map { Dictionary($0.entries.map { ($0.tagID, $0.value) }, uniquingKeysWith: { first, _ in first }) }
+        }
+        return values(a) == values(b)
+    }
+
     /// Remove a tag
     @discardableResult
     public mutating func remove(tagID: UInt16) -> IFDEntry? {

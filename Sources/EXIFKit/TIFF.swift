@@ -154,7 +154,8 @@ public struct TIFFStructure: Sendable {
     public var latitude: Double? {
         guard let coords = gpsIFD?.value(for: Tag.gpsLatitude),
               let ref = gpsIFD?.value(for: Tag.gpsLatitudeRef)?.stringValue else { return nil }
-        guard let degrees = degreesFromDMS(coords) else { return nil }
+        // "No fix" placeholders (Panasonic writes 0xFFFFFFFF/1) aren't a position
+        guard let degrees = degreesFromDMS(coords), degrees <= 90 else { return nil }
         return ref == "S" ? -degrees : degrees
     }
 
@@ -162,7 +163,7 @@ public struct TIFFStructure: Sendable {
     public var longitude: Double? {
         guard let coords = gpsIFD?.value(for: Tag.gpsLongitude),
               let ref = gpsIFD?.value(for: Tag.gpsLongitudeRef)?.stringValue else { return nil }
-        guard let degrees = degreesFromDMS(coords) else { return nil }
+        guard let degrees = degreesFromDMS(coords), degrees <= 180 else { return nil }
         return ref == "W" ? -degrees : degrees
     }
 

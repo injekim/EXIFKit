@@ -60,9 +60,7 @@ public struct TIFFFileContainer {
         // The target's own byte order: a structure read from another file may use the other one
         let byteOrder = original.byteOrder
         // From another file (or built fresh): written as-is, its IFD0 and IFD1 would describe the wrong pixels
-        let sameImage = embedded || structure.sourceTIFFData == originalData
-            || isSameImage(structure, as: original, in: originalData)
-        var structure = sameImage ? structure : metadata(of: structure, keepingImageOf: original, in: originalData)
+        var structure = embedded ? structure : resolved(structure, onto: original, in: originalData)
         // IPTC is a byte stream Photoshop stores as LONG: re-encoded in the other byte order, it would be scrambled
         if structure.byteOrder != byteOrder, let value = structure.ifd0.value(for: Tag.iptc) {
             var words: [UInt32] = []
@@ -138,6 +136,12 @@ public struct TIFFFileContainer {
         }
 
         return data
+    }
+
+    /// `structure` as written onto `original` (parsed from `data`): whole when read from the same image, else only its metadata
+    static func resolved(_ structure: TIFFStructure, onto original: TIFFStructure, in data: Data) -> TIFFStructure {
+        structure.sourceTIFFData == data || isSameImage(structure, as: original, in: data)
+            ? structure : metadata(of: structure, keepingImageOf: original, in: data)
     }
 
     /// Whether `structure` was read from the image in `data`, possibly before an earlier write. Writes never move
