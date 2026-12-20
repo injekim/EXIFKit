@@ -118,12 +118,12 @@ What strip removes, per format. "Identifying tags" are GPS, Artist, Photographer
 | PNG | `eXIf`, XMP `iTXt`, `Raw profile type …` text chunks | other chunks byte for byte; a non-default Orientation |
 | TIFF/DNG/CR2/NEF/ARW/PEF/ORF/RW2/SRW | GPS IFDs, identifying tags; EXIF, XMP and IPTC of embedded preview JPEGs; the EXIF IFD too when it has no MakerNote | image tags; an EXIF IFD that holds a MakerNote, with the MakerNote (decoders read white balance and levels from it) |
 | CR3 | GPS (CMT4), identifying tags of CMT1/CMT2, the XMP packet, QuickTime creation/modification times, preview JPEG metadata | Make/Model, capture settings, the MakerNote (CMT3): LibRaw takes its colour data from them |
-| RAF | GPS, identifying tags, XMP/IPTC of the embedded JPEG; metadata of its MPF images | the embedded JPEG's EXIF IFD and MakerNote (LibRaw reads Fujifilm's colour data there) |
+| RAF | GPS, identifying tags, XMP/IPTC of the embedded JPEG; metadata of its MPF images; the raw-data header's copies of the artist, copyright, capture time, time zone and serial numbers (zeroed in place) | the embedded JPEG's EXIF IFD and MakerNote (LibRaw reads Fujifilm's colour data there) |
 | HEIF | Exif items (zeroed in place); XMP items of the main image (blanked to an empty packet) | everything else, including XMP of auxiliary images such as HDR gain maps (rendering data); orientation lives in `irot`/`imir` |
 
 Checked on 18 real RAW files (Apple, Canon, Fujifilm, Leica, Nikon, OM/Olympus, Panasonic, Pentax, Samsung, Sony), with the format auto-detected and given explicitly: LibRaw decodes each stripped file to the same raw data, white balance, levels and colour matrix as the original.
 
-**What strip does not remove from RAW files:** serial numbers, owner names and capture times inside MakerNotes (decoders need the MakerNote, which is opaque to EXIFKit); the RAF CFA directory, which on recent Fujifilm bodies repeats the artist, copyright, capture time and time zone, and body and lens serial numbers; and CR3's CTMD timed-metadata track (capture time, exposure). A plain TIFF whose EXIF IFD holds a MakerNote keeps it too. Convert to JPEG/PNG first if those matter.
+**What strip does not remove from RAW files:** serial numbers, owner names and capture times inside MakerNotes (decoders need the MakerNote, which is opaque to EXIFKit; e.g. Fujifilm's InternalSerialNumber); other text in a RAF's raw-data header outside its record 0xC000; and CR3's CTMD timed-metadata track (capture time, exposure). A plain TIFF whose EXIF IFD holds a MakerNote keeps it too. Convert to JPEG/PNG first if those matter.
 
 ### Reading Any Tag
 
@@ -186,6 +186,7 @@ The library is layered: container parsers find TIFF data within each format, the
 | CR3 | Full ISOBMFF box tree rebuild with recalculated sizes |
 | HEIF/HEIC | In-place replacement when data fits; append + iloc offset update otherwise |
 | RAF | Modify embedded JPEG preview, recalculate header offsets if size changes |
+| RW2 | The camera's EXIF IFD (with the MakerNote) and GPS IFD live in the JpgFromRaw (IFD0 0x002E): they're read from there, and EXIF/GPS edits are written there in place, at the block's length, so nothing in the file moves; a block that no longer fits (e.g. repacked by exiftool) moves the JpgFromRaw to the end of the file. The RW2's own small EXIF IFD follows the edits for the tags it has; IFD0/IFD1 edits go into the RW2's IFDs as for other RAWs |
 
 ## Bug Fix History
 
@@ -229,9 +230,8 @@ Later fixes, and the source-breaking change to `setGPSCoordinates` (it now `thro
 - **MakerNotes copied between files** — Writing a structure read from another file into a JPEG, PNG or HEIF serializes a fresh block, so an offset-based MakerNote from that file won't stay valid. TIFF, DNG and TIFF-based RAW targets keep their own MakerNote instead (see [Write Strategies](#write-strategies)); RAF and CR3 targets take the whole structure, so a foreign one replaces a RAF's Make/Model and MakerNote, which decoders need
 - **Byte-order-dependent blobs** — Writing a structure into a TIFF or RAW of the other byte order converts typed values and IPTC, but not UNDEFINED values that hold multi-byte data (a UNICODE UserComment, OECF, DeviceSettingDescription)
 - **JPEG MPF secondary images** — Images after the primary one (MPF) aren't read or written; strip zeroes their metadata
-- **RW2 EXIF IFD** — Panasonic stores the EXIF IFD (ISO, exposure) inside the embedded JpgFromRaw, which isn't read; IFD0 tags are
 - **RAW strip keeps MakerNotes** — see [Stripping EXIF](#stripping-exif)
-- **Edits reach the main EXIF only** — Removing GPS through `write` leaves the copy in an embedded preview JPEG (e.g. Apple ProRAW); `strip` clears previews too
+- **Edits to preview JPEGs** — In TIFF-based RAW/DNG files (e.g. Apple ProRAW), a changed or removed GPS IFD is removed from embedded preview JPEGs, not updated (a preview has no room to grow); other edits reach the main EXIF only, as do all edits to JPEG MPF secondaries and CR3 previews. `strip` clears previews
 
 ## License
 
