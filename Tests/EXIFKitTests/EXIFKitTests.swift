@@ -2107,7 +2107,7 @@ final class EXIFKitTests: XCTestCase {
 
     /// A Panasonic-style RW2: magic 0x55, a small EXIF IFD of its own, and the camera's full EXIF (with a
     /// MakerNote) and GPS IFDs in the JpgFromRaw (IFD0 0x002E), whose APP1 has `slack` bytes after its IFDs
-    private func buildRW2(slack: Int = 512, jpegPrefix: Data = Data(), jpegAsBytes: Bool = false, rawOffset: UInt32? = nil) throws -> Data {
+    private func buildRW2(slack: Int = 512, jpegPrefix: Data = Data(), jpegAsBytes: Bool = false, raw: Data? = nil) throws -> Data {
         var embedded = TIFFStructure(byteOrder: .littleEndian)
         embedded.ifd0.set(tagID: Tag.make, value: .ascii("Panasonic"))
         embedded.ifd0.set(tagID: Tag.artist, value: .ascii("Camera Owner"))
@@ -2127,12 +2127,21 @@ final class EXIFKitTests: XCTestCase {
         let jpgFromRaw = Data([0xFF, 0xD8]) + jpegPrefix + jpeg.dropFirst(2)
         structure.ifd0.set(tagID: 0x002E, value: jpegAsBytes ? .bytes([UInt8](jpgFromRaw)) : .undefined(jpgFromRaw))
         structure.ifd0.set(tagID: 0x0017, value: .short(200)) // Panasonic's own ISO
-        if let rawOffset { structure.ifd0.set(tagID: 0x0118, value: .long(rawOffset)) }
+        if raw != nil { structure.ifd0.set(tagID: 0x0118, value: .long(1)) } // RawDataOffset, set below
         structure.exifIFD = IFD()
         structure.exifIFD!.set(tagID: Tag.isoSpeedRatings, value: .short(200))
         var data = TIFFSerializer.serialize(structure)
         data[2] = 0x55
+        if let raw {
+            setRawDataOffset(data.count, in: &data)
+            data += raw
+        }
         return data
+    }
+
+    private func setRawDataOffset(_ offset: Int, in rw2: inout Data) {
+        let entry = rw2.range(of: Data([0x18, 0x01, 0x04, 0x00, 0x01, 0, 0, 0]))!
+        rw2.replaceSubrange(entry.upperBound..<entry.upperBound + 4, with: withUnsafeBytes(of: UInt32(offset).littleEndian) { Data($0) })
     }
 
     private func jpgFromRawEXIF(in rw2: Data) throws -> TIFFStructure {
@@ -2209,11 +2218,9 @@ final class EXIFKitTests: XCTestCase {
 
     /// A JpgFromRaw whose bytes reach the raw data isn't moved: moving zeroes its old bytes
     func testRW2JpgFromRawOverlappingRawDataIsNotRelocated() throws {
-        var rw2 = try buildRW2(slack: 0, rawOffset: 1)
+        var rw2 = try buildRW2(slack: 0, raw: Data(repeating: 0xAB, count: 64))
         // RawDataOffset inside the JPEG (a bad JpgFromRaw count)
-        let entry = rw2.range(of: Data([0x18, 0x01, 0x04, 0x00, 0x01, 0, 0, 0, 0x01, 0, 0, 0]))!
-        let inside = UInt32(rw2.range(of: Data([0xFF, 0xD8, 0xFF]))!.lowerBound + 100)
-        rw2.replaceSubrange(entry.upperBound - 4..<entry.upperBound, with: withUnsafeBytes(of: inside.littleEndian) { Data($0) })
+        setRawDataOffset(rw2.range(of: Data([0xFF, 0xD8, 0xFF]))!.lowerBound + 100, in: &rw2)
         var structure = try EXIFKit.read(from: rw2)
         structure.exifIFD!.set(tagID: Tag.userComment, value: .undefined(Data(count: 8) + Data(repeating: 0x41, count: 300)))
         XCTAssertThrowsError(try EXIFKit.write(structure, to: rw2))
@@ -2221,13 +2228,83 @@ final class EXIFKitTests: XCTestCase {
 
     /// A relocated JpgFromRaw sits after the raw data: later growing edits relocate it again
     func testRW2RelocatesAgainAfterRelocation() throws {
-        let rw2 = try buildRW2(slack: 0, rawOffset: 8)
+        let raw = Data(repeating: 0xAB, count: 4096)
+        let rw2 = try buildRW2(slack: 0, raw: raw)
         var structure = try EXIFKit.read(from: rw2)
         structure.exifIFD!.set(tagID: Tag.userComment, value: .undefined(Data(count: 8) + Data(repeating: 0x41, count: 300)))
         let once = try EXIFKit.write(structure, to: rw2)
         var again = try EXIFKit.read(from: once)
         again.exifIFD!.set(tagID: Tag.userComment, value: .undefined(Data(count: 8) + Data(repeating: 0x42, count: 600)))
-        XCTAssertEqual(try EXIFKit.read(from: EXIFKit.write(again, to: once)).exifIFD?.value(for: Tag.userComment)?.count, 608)
+        let twice = try EXIFKit.write(again, to: once)
+        XCTAssertEqual(try EXIFKit.read(from: twice).exifIFD?.value(for: Tag.userComment)?.count, 608)
+        XCTAssertNotNil(twice.range(of: raw))
+        // What the first write appended after the raw data is still zeroed, and strip still works there
+        XCTAssertNil(twice.range(of: Data(repeating: 0x41, count: 300)))
+        XCTAssertNoThrow(try EXIFKit.strip(from: twice))
+    }
+
+    /// One damaged byte makes the EXIF IFD claim raw data as a value: a write or strip that would zero it throws
+    func testRW2WithDamagedIFDKeepsItsRawData() throws {
+        let raw = Data(repeating: 0xAB, count: 4096)
+        var rw2 = try buildRW2(raw: raw)
+        let start = rw2.count - raw.count
+        // The RW2's own EXIF IFD holds one entry, ISO. As a 200-byte ASCII string its value lies in the raw data
+        let own = try TIFFParser.parse(rw2, magic: [0x0055])
+        let entry = Int(own.ifd0.value(for: Tag.exifIFDPointer)!.uint32Value!) + 2
+        var bytes = ByteWriter(byteOrder: .littleEndian)
+        bytes.writeUInt16(Tag.dateTimeOriginal); bytes.writeUInt16(2); bytes.writeUInt32(200); bytes.writeUInt32(UInt32(start + 1000))
+        rw2.replaceSubrange(entry..<entry + 12, with: bytes.data)
+
+        let structure = try EXIFKit.read(from: rw2)
+        XCTAssertEqual(try EXIFKit.write(structure, to: rw2), rw2) // nothing to zero: still a no-op
+        var edited = structure
+        edited.exifIFD!.set(tagID: Tag.dateTimeOriginal, value: .ascii("2024:01:01 00:00:00"))
+        XCTAssertThrowsError(try EXIFKit.write(edited, to: rw2))
+        XCTAssertThrowsError(try EXIFKit.strip(from: rw2))
+        // An edit that leaves that value alone still goes through, raw data intact
+        var gps = structure
+        try gps.setGPSCoordinates(latitude: 1, longitude: 2)
+        XCTAssertEqual(try EXIFKit.write(gps, to: rw2).suffix(raw.count), raw)
+    }
+
+    /// A damaged EXIF pointer into the raw data, at bytes that nearly parse as an IFD: still raw data
+    func testRW2PointerIntoRawDataIsNotTrusted() throws {
+        func entry(_ tag: UInt16, _ type: UInt16) -> [UInt16] { [tag, type, 20, 0, 0x1000, 0] } // 20 bytes at 0x1000
+        for entries in [entry(0xA431, 2) + entry(0x9003, 2), entry(0x9003, 2) + entry(0xA431, 0x99)] { // tags descending; bad type
+            var table = ByteWriter(byteOrder: .littleEndian)
+            table.writeUInt16(2)
+            entries.forEach { table.writeUInt16($0) }
+            table.writeUInt32(0)
+            var rw2 = try buildRW2(raw: Data(repeating: 0xAB, count: 1000) + table.data + Data(repeating: 0xAB, count: 8000))
+            let pointer = rw2.range(of: Data([0x69, 0x87, 0x04, 0x00, 0x01, 0, 0, 0]))!.upperBound
+            let target = UInt32(rw2.count - 8000 - table.data.count)
+            rw2.replaceSubrange(pointer..<pointer + 4, with: withUnsafeBytes(of: target.littleEndian) { Data($0) })
+            XCTAssertThrowsError(try EXIFKit.strip(from: rw2))
+        }
+    }
+
+    /// Older versions left dead bytes between the IFDs they appended after the raw data: those aren't raw data
+    func testRW2WithDeadBytesAfterRawDataCanBeStripped() throws {
+        let raw = Data(repeating: 0xAB, count: 4096)
+        var rw2 = try buildRW2(raw: raw)
+        let own = try TIFFParser.parse(rw2, magic: [0x0055])
+        let pointer = rw2.range(of: Data([0x69, 0x87, 0x04, 0x00, 0x01, 0, 0, 0]))!.upperBound
+        let exif = Int(own.ifd0.value(for: Tag.exifIFDPointer)!.uint32Value!)
+        let moved = rw2.count
+        rw2 += rw2[exif..<exif + 18] + Data(repeating: 0xCD, count: 50) // the EXIF IFD (one entry), then dead bytes
+        rw2.replaceSubrange(pointer..<pointer + 4, with: withUnsafeBytes(of: UInt32(moved).littleEndian) { Data($0) })
+        var structure = try EXIFKit.read(from: rw2)
+        structure.exifIFD!.set(tagID: Tag.isoSpeedRatings, value: .short(400))
+        let written = try EXIFKit.write(structure, to: rw2)
+        XCTAssertEqual(try TIFFParser.parse(written, magic: [0x0055]).iso, 400)
+        // ...and dead copies of the JpgFromRaw, whose EXIF strip blanks
+        var dead = TIFFStructure(byteOrder: .littleEndian)
+        dead.ifd0.set(tagID: Tag.artist, value: .ascii("Dead Copy"))
+        rw2.insert(contentsOf: buildJPEG(exif: TIFFSerializer.serialize(dead)), at: moved)
+        rw2.replaceSubrange(pointer..<pointer + 4, with: withUnsafeBytes(of: UInt32(rw2.count - 68).littleEndian) { Data($0) })
+        let stripped = try EXIFKit.strip(from: rw2)
+        XCTAssertNotNil(stripped.range(of: raw))
+        XCTAssertNil(stripped.range(of: Data("Dead Copy".utf8)))
     }
 
     /// A descriptive tag in both IFD0s is edited and removed in both; XMP stays in the RW2's own IFD0

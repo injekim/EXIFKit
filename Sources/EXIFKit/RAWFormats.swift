@@ -171,7 +171,9 @@ public struct RAWContainer {
             // Non-standard magic numbers that TIFFParser.parse rejects: parse with our own reader
             return try TIFFFileContainer.writeEXIFInternal(structure, to: data, originalStructure: try readORF(from: data))
         case .rw2:
-            return try writeRW2(structure, to: data)
+            let result = try writeRW2(structure, to: data)
+            try requireRawDataIntact(in: result, from: data)
+            return result
         default:
             // CR2, NEF, ARW, PEF, SRW all use standard TIFF magic 42
             return try TIFFFileContainer.writeEXIF(structure, to: data)
@@ -261,11 +263,7 @@ public struct RAWContainer {
             || !IFD.sameEntries(embedded.gpsIFD, jpeg.structure.gpsIFD) {
             block = try TIFFSerializer.serialize(embedded, replacing: jpeg.tiff, limit: jpeg.tiff.count)
             if block.count > jpeg.tiff.count {
-                // No room in place (e.g. exiftool repacked the APP1): the JPEG grows and moves to the end of the file.
-                // Its old bytes are zeroed, so they must not reach into the raw data (a bad count could).
-                if let raw = rw2.ifd0.value(for: 0x0118)?.uint32Value.map(Int.init), jpeg.jpeg.lowerBound < raw, raw < jpeg.jpeg.upperBound {
-                    throw EXIFError.writeFailed("RW2 JpgFromRaw overlaps the raw data; its EXIF can't grow")
-                }
+                // No room in place (e.g. exiftool repacked the APP1): the JPEG grows and moves to the end of the file
                 relocated = try JPEGContainer.writeEXIF(embedded, to: Data(data[(data.startIndex + jpeg.jpeg.lowerBound)..<(data.startIndex + jpeg.jpeg.upperBound)]))
                 block = jpeg.tiff
             }
@@ -289,6 +287,46 @@ public struct RAWContainer {
         result.replaceSubrange(result.startIndex + target.range.lowerBound..<result.startIndex + target.range.upperBound,
                                with: block + Data(count: jpeg.tiff.count - block.count))
         return result
+    }
+
+    /// Throws if `result`, a write or strip of the RW2 `original`, changed its raw data. A damaged count or offset can
+    /// make an IFD claim raw bytes as its own, which a write would then zero, though the photo still decodes.
+    static func requireRawDataIntact(in result: Data, from original: Data) throws {
+        let rw2 = try TIFFParser.parse(original, magic: [0x0055])
+        // RawDataOffset, or StripOffsets on bodies before it; a placeholder (0xFFFFFFFF) is past the end
+        guard let raw = (rw2.ifd0.value(for: 0x0118) ?? rw2.ifd0.value(for: 0x0111))?.uint32Value.map(Int.init),
+              raw < original.count else { return }
+        var reader = ByteReader(data: original, byteOrder: rw2.byteOrder)
+        try reader.seek(to: 4)
+        let ifds = [try reader.readUInt32(), rw2.ifd0.nextIFDOffset,
+                    rw2.ifd0.value(for: Tag.exifIFDPointer)?.uint32Value, rw2.ifd0.value(for: Tag.gpsIFDPointer)?.uint32Value]
+        // The raw data runs to the end of the file, less what earlier writes appended. That starts at the first
+        // well-formed IFD after the raw offset (raw bytes don't form one), or before it, at values that reach to
+        // there with only zeros between. A damaged range inside the raw data has raw bytes after it instead.
+        let offsets = ifds.compactMap { $0.map(Int.init) }
+        var end = offsets.filter { $0 >= raw && isWellFormedIFD(in: original, at: $0, byteOrder: rw2.byteOrder) }.min() ?? original.count
+        for range in offsets.flatMap({ TIFFFileContainer.ifdRanges(in: original, at: $0, byteOrder: rw2.byteOrder) })
+            .filter({ $0.lowerBound >= raw }).sorted(by: { $0.upperBound > $1.upperBound }) where range.upperBound <= end {
+            guard original[(original.startIndex + range.upperBound)..<(original.startIndex + end)].allSatisfy({ $0 == 0 }) else { break }
+            end = range.lowerBound
+        }
+        guard result.count >= end,
+              original[(original.startIndex + raw)..<(original.startIndex + end)] == result[(result.startIndex + raw)..<(result.startIndex + end)] else {
+            throw EXIFError.writeFailed("The RW2's metadata is damaged: this write would overwrite its raw data")
+        }
+    }
+
+    /// Whether an IFD table with ascending tags and valid types is at `offset`
+    private static func isWellFormedIFD(in data: Data, at offset: Int, byteOrder: ByteOrder) -> Bool {
+        var reader = ByteReader(data: data, byteOrder: byteOrder)
+        guard (try? reader.seek(to: offset)) != nil, let count = try? reader.readUInt16(), count > 0 else { return false }
+        var previous = -1
+        for _ in 0..<count {
+            guard let tag = try? reader.readUInt16(), let type = try? reader.readUInt16(), Int(tag) > previous, (1...13).contains(type),
+                  (try? reader.readUInt32()) != nil, (try? reader.readUInt32()) != nil else { return false }
+            previous = Int(tag)
+        }
+        return true
     }
 
     /// `target` with the changes from `old` to `new` applied, for the tags `target` has

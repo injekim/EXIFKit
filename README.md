@@ -186,7 +186,7 @@ The library is layered: container parsers find TIFF data within each format, the
 | CR3 | Full ISOBMFF box tree rebuild with recalculated sizes |
 | HEIF/HEIC | In-place replacement when data fits; append + iloc offset update otherwise |
 | RAF | Modify embedded JPEG preview, recalculate header offsets if size changes |
-| RW2 | The camera's EXIF IFD (with the MakerNote), GPS IFD and descriptive IFD0 tags (Software, DateTime, Artist, Copyright) live in the JpgFromRaw (IFD0 0x002E): they're read from there, and edits to them are written there in place, at the block's length, so nothing in the file moves; a block that no longer fits (e.g. repacked by exiftool) moves the JpgFromRaw to the end of the file, unless its bytes reach the raw data (then the write throws). The RW2's own small EXIF IFD and its ISO tag follow the edits; other IFD0/IFD1 edits go into the RW2's IFDs as for other RAWs |
+| RW2 | The camera's EXIF IFD (with the MakerNote), GPS IFD and descriptive IFD0 tags (Software, DateTime, Artist, Copyright) live in the JpgFromRaw (IFD0 0x002E): they're read from there, and edits to them are written there in place, at the block's length, so nothing in the file moves; a block that no longer fits (e.g. repacked by exiftool) moves the JpgFromRaw to the end of the file. A write or strip that would change the raw data, because the file's metadata is damaged and points into it, throws. The RW2's own small EXIF IFD and its ISO tag follow the edits; other IFD0/IFD1 edits go into the RW2's IFDs as for other RAWs |
 
 ## Bug Fix History
 
