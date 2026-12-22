@@ -155,7 +155,29 @@ public struct CR3Container {
             output.replaceSubrange(start..<start + capacity, with: tiff + Data(count: capacity - tiff.count))
         }
 
+        try requireImageDataIntact(in: output, from: data)
         return output
+    }
+
+    /// Throws if `result` changed the tracks of the CR3 `original`, the image data they record, or the thumbnail and
+    /// preview. A damaged size can make a metadata box reach into them, and it is padded or blanked to its end.
+    private static func requireImageDataIntact(in result: Data, from original: Data) throws {
+        guard let moov = try ISOBMFFParser.parse(original).first(where: { $0.type == "moov" }) else { return }
+        let moovEnd = moov.fileOffset + moov.totalSize
+        var ranges = ISOBMFFParser.chunkRanges(in: moov, fileSize: original.count)
+        ranges += moov.children(ofType: "trak").map { $0.fileOffset..<min($0.fileOffset + $0.totalSize, moovEnd) }
+        // Found by type, not in the box tree: a damaged box before them hides them there
+        for type in [Data("THMB".utf8), Data("uuid".utf8) + previewUUID] {
+            guard let found = original.range(of: type), found.lowerBound - original.startIndex >= 4 else { continue }
+            var reader = ByteReader(data: original, byteOrder: .bigEndian)
+            let start = found.lowerBound - original.startIndex - 4
+            try reader.seek(to: start)
+            let end = start + Int(try reader.readUInt32())
+            if end > start, end <= original.count { ranges.append(start..<end) }
+        }
+        guard TIFFFileContainer.changedRanges(ranges, in: result, from: original).isEmpty else {
+            throw EXIFError.writeFailed("The CR3's metadata is damaged: this write would overwrite its image data")
+        }
     }
 
     // MARK: - Stripping
@@ -177,6 +199,7 @@ public struct CR3Container {
             let packet = ISOBMFFParser.blankXMPPacket(length: max(0, length))
             result.replaceSubrange(start..<start + packet.count, with: packet)
         }
+        try requireImageDataIntact(in: result, from: data) // before the track times below are zeroed
         // QuickTime creation/modification times repeat the capture time (in UTC); they're fixed-size
         func zeroTimes(in boxes: [ISOBMFFBox]) {
             for box in boxes {
@@ -196,6 +219,10 @@ public struct CR3Container {
     /// The uuid of an XMP box in ISOBMFF files: be7acfcb-97a9-42e8-9c71-999491e3afac
     static let xmpUUID = Data([0xBE, 0x7A, 0xCF, 0xCB, 0x97, 0xA9, 0x42, 0xE8,
                                0x9C, 0x71, 0x99, 0x94, 0x91, 0xE3, 0xAF, 0xAC])
+
+    /// The uuid of the box that holds the preview JPEG (PRVW): eaf42b5e-1c98-4b88-b9fb-b7dc406e4d16
+    static let previewUUID = Data([0xEA, 0xF4, 0x2B, 0x5E, 0x1C, 0x98, 0x4B, 0x88,
+                                   0xB9, 0xFB, 0xB7, 0xDC, 0x40, 0x6E, 0x4D, 0x16])
 
     // MARK: - Helpers
 

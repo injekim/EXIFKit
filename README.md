@@ -186,7 +186,12 @@ The library is layered: container parsers find TIFF data within each format, the
 | CR3 | Full ISOBMFF box tree rebuild with recalculated sizes |
 | HEIF/HEIC | In-place replacement when data fits; append + iloc offset update otherwise |
 | RAF | Modify embedded JPEG preview, recalculate header offsets if size changes |
-| RW2 | The camera's EXIF IFD (with the MakerNote), GPS IFD and descriptive IFD0 tags (Software, DateTime, Artist, Copyright) live in the JpgFromRaw (IFD0 0x002E): they're read from there, and edits to them are written there in place, at the block's length, so nothing in the file moves; a block that no longer fits (e.g. repacked by exiftool) moves the JpgFromRaw to the end of the file. A write or strip that would change the raw data, because the file's metadata is damaged and points into it, throws. The RW2's own small EXIF IFD and its ISO tag follow the edits; other IFD0/IFD1 edits go into the RW2's IFDs as for other RAWs |
+| RW2 | The camera's EXIF IFD (with the MakerNote), GPS IFD and descriptive IFD0 tags (Software, DateTime, Artist, Copyright) live in the JpgFromRaw (IFD0 0x002E): they're read from there, and edits to them are written there in place, at the block's length, so nothing in the file moves; a block that no longer fits (e.g. repacked by exiftool) moves the JpgFromRaw to the end of the file. The RW2's own small EXIF IFD and its ISO tag follow the edits; other IFD0/IFD1 edits go into the RW2's IFDs as for other RAWs |
+
+TIFF-based files, RAF, CR3 and HEIF are checked after every write and strip. If the image data the file records (raw data, previews, thumbnails), or the entries that locate it, would be lost because the file's metadata is damaged, the call throws `EXIFError.writeFailed` and returns nothing. Other edits to a damaged file still work. Limits:
+
+- The check is cautious: a damaged entry that describes only a thumbnail also blocks edits, as rewriting the IFD would drop it. So can a TIFF whose strip byte counts are too high, if metadata and images are interleaved within the excess.
+- Not covered: image data recorded past the end of a truncated file; a damaged TIFF header that points into other metadata (such a file no longer opens anyway); and metadata decoders use, such as the MakerNote's white balance.
 
 ## Bug Fix History
 

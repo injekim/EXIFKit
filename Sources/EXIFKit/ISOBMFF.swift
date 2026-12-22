@@ -293,6 +293,46 @@ public struct ISOBMFFParser {
         return ids.first ?? 0
     }
 
+    /// The chunks of image data that a moov box's tracks record, within a file of `fileSize` bytes
+    static func chunkRanges(in moov: ISOBMFFBox, fileSize: Int) -> [Range<Int>] {
+        moov.children(ofType: "trak").flatMap { track -> [Range<Int>] in
+            guard let table = track.find(path: "mdia/minf/stbl"), let sizes = table.child(ofType: "stsz")?.data,
+                  let map = table.child(ofType: "stsc")?.data,
+                  let offsets = (table.child(ofType: "co64") ?? table.child(ofType: "stco")) else { return [] }
+            // Each starts with version and flags. stsz: a size for all samples or 0, count, sizes.
+            // stsc: count, then first chunk (from 1), samples per chunk, description. co64/stco: count, offsets.
+            var size = ByteReader(data: sizes, byteOrder: .bigEndian), run = ByteReader(data: map, byteOrder: .bigEndian)
+            var offset = ByteReader(data: offsets.data, byteOrder: .bigEndian)
+            var ranges: [Range<Int>] = []
+            try? { // a short table ends the list
+                try size.seek(to: 4); try run.seek(to: 4); try offset.seek(to: 4)
+                let common = Int(try size.readUInt32())
+                var samplesLeft = Int(try size.readUInt32())
+                var runsLeft = Int(try run.readUInt32())
+                func nextRun() throws -> (first: Int, samples: Int)? {
+                    guard runsLeft > 0 else { return nil }
+                    runsLeft -= 1
+                    let next = (Int(try run.readUInt32()), Int(try run.readUInt32()))
+                    _ = try run.readUInt32()
+                    return next
+                }
+                var perChunk = 0
+                var next = try nextRun()
+                for chunk in 1...max(1, Int(try offset.readUInt32())) {
+                    if let run = next, run.first <= chunk { perChunk = run.samples; next = try nextRun() }
+                    let high = offsets.type == "co64" ? Int(try offset.readUInt32()) : 0
+                    let start = high << 32 | Int(try offset.readUInt32())
+                    let samples = min(perChunk, samplesLeft)
+                    samplesLeft -= samples
+                    let length = common != 0 ? min(samples, fileSize) * common : try (0..<samples).reduce(0) { sum, _ in try sum + Int(size.readUInt32()) }
+                    if (0...fileSize).contains(start), length <= fileSize - start { ranges.append(start..<start + length) }
+                    if samplesLeft == 0 { break }
+                }
+            }()
+            return ranges
+        }
+    }
+
     /// Each `infe` entry (version 2+): item ID, 4-byte item type, and for "mime" items the content type
     static func itemInfos(in meta: ISOBMFFBox) -> [(id: UInt32, type: Data, contentType: String?)] {
         guard let iinf = meta.child(ofType: "iinf") else { return [] }

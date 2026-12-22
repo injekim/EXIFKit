@@ -2435,4 +2435,420 @@ final class EXIFKitTests: XCTestCase {
         RAFContainer.scrubRawDataHeader(in: &data, values: [])
         XCTAssertNotNil(data.range(of: Data("FUJIFILMCCD-RAW ".utf8)))
     }
+
+    // MARK: - Damaged metadata must not cost image data
+
+    private enum ImagePlace: CaseIterable { case ifd0Strip, subIFDTile, thirdIFDJPEG, chainedSubIFDStrip }
+    private enum Damage { case none, exif, thirdIFD }
+
+    /// IFD0 (EXIF IFD, SubIFD) → IFD1 (SubIFD) → IFD2, then 4096 bytes of image recorded in `place`. The damaged IFD
+    /// has an ASCII entry whose 200-byte value lies in the image.
+    private func buildTIFF(imageIn place: ImagePlace, damage: Damage, magic: UInt16 = 42) -> Data {
+        let byteOrder = ByteOrder.littleEndian
+        let image = Data(repeating: 0xAB, count: 4096)
+        func build(imageAt start: Int, offsets: [Int]) -> [Data] {
+            var ifds = Array(repeating: IFD(), count: 6) // IFD0, IFD1, IFD2, EXIF, SubIFD of IFD0, SubIFD of IFD1
+            for i in ifds.indices { ifds[i].set(tagID: 0x0100, value: .long(640)) }
+            ifds[0].set(tagID: Tag.artist, value: .ascii("Jane Photographer"))
+            ifds[0].set(tagID: Tag.exifIFDPointer, value: .long(UInt32(offsets[3])))
+            ifds[0].set(tagID: 0x014A, value: .long(UInt32(offsets[4])))
+            ifds[1].set(tagID: 0x014A, value: .long(UInt32(offsets[5])))
+            ifds[0].nextIFDOffset = UInt32(offsets[1])
+            ifds[1].nextIFDOffset = UInt32(offsets[2])
+            let (index, tags): (Int, (UInt16, UInt16)) = switch place {
+            case .ifd0Strip: (0, (0x0111, 0x0117))
+            case .subIFDTile: (4, (0x0144, 0x0145))
+            case .thirdIFDJPEG: (2, (0x0201, 0x0202))
+            case .chainedSubIFDStrip: (5, (0x0111, 0x0117))
+            }
+            ifds[index].set(tagID: tags.0, value: .long(UInt32(start)))
+            ifds[index].set(tagID: tags.1, value: .long(UInt32(image.count)))
+            ifds[3].set(tagID: Tag.dateTimeOriginal, value: damage == .exif ? .long(0xDEAD_BEEF) : .ascii("2024:01:01 00:00:00"))
+            ifds[2].set(tagID: Tag.artist, value: damage == .thirdIFD ? .long(0xDEAD_BEEF) : .ascii("page3-owner"))
+            return ifds.enumerated().map { IFDWriter.writeIFD($1, baseOffset: UInt32(offsets[$0]), byteOrder: byteOrder) }
+        }
+        var offsets = [8]
+        for block in build(imageAt: 0, offsets: Array(repeating: 0, count: 6)) { offsets.append(offsets.last! + block.count) }
+        var writer = ByteWriter(byteOrder: byteOrder)
+        writer.writeBytes([0x49, 0x49]); writer.writeUInt16(magic); writer.writeUInt32(8)
+        build(imageAt: offsets[6], offsets: offsets).forEach { writer.writeBytes($0) }
+        var data = writer.data + image
+        if let marker = data.range(of: Data([4, 0, 1, 0, 0, 0, 0xEF, 0xBE, 0xAD, 0xDE])) { // the damaged entry, after its tag
+            var entry = ByteWriter(byteOrder: byteOrder)
+            entry.writeUInt16(2); entry.writeUInt32(200); entry.writeUInt32(UInt32(offsets[6] + 1000))
+            data.replaceSubrange(marker, with: entry.data)
+        }
+        return data
+    }
+
+    func testDamagedIFDKeepsImageData() throws {
+        for place in ImagePlace.allCases {
+            for (format, magic) in [(ImageFormat.tiff, UInt16(42)), (.nef, 42), (.orf, 0x4F52)] {
+                let label = "\(place) \(format)"
+                func image(_ data: Data, in original: Data) -> Data { data.dropFirst(original.count - 4096).prefix(4096) }
+                func dated(_ data: Data) throws -> Data { // replaces the EXIF IFD's date, and grows the file
+                    var structure = try EXIFKit.read(from: data, format: format)
+                    structure.exifIFD!.set(tagID: Tag.dateTimeOriginal, value: .ascii("2025:02:02 00:00:00 and more"))
+                    return try EXIFKit.write(structure, to: data, format: format)
+                }
+
+                let healthy = buildTIFF(imageIn: place, damage: .none, magic: magic)
+                XCTAssertEqual(try image(dated(healthy), in: healthy), healthy.suffix(4096), label)
+                XCTAssertEqual(try image(EXIFKit.strip(from: healthy, format: format), in: healthy), healthy.suffix(4096), label)
+
+                let damaged = buildTIFF(imageIn: place, damage: .exif, magic: magic)
+                XCTAssertThrowsError(try dated(damaged), label)
+                XCTAssertThrowsError(try EXIFKit.strip(from: damaged, format: format), label)
+                // Edits that leave the damaged value alone go through
+                var structure = try EXIFKit.read(from: damaged, format: format)
+                XCTAssertEqual(try EXIFKit.write(structure, to: damaged, format: format), damaged, label)
+                try structure.setGPSCoordinates(latitude: 1, longitude: 2)
+                XCTAssertEqual(try image(EXIFKit.write(structure, to: damaged, format: format), in: damaged), damaged.suffix(4096), label)
+
+                // Only strip touches the third IFD
+                let page = buildTIFF(imageIn: place, damage: .thirdIFD, magic: magic)
+                XCTAssertEqual(try image(dated(page), in: page), page.suffix(4096), label)
+                XCTAssertThrowsError(try EXIFKit.strip(from: page, format: format), label)
+            }
+        }
+    }
+
+    /// A header pointing into the image data: the bytes there aren't an IFD, though they read as an empty one
+    func testHeaderPointingIntoImageDataIsRefused() throws {
+        var tiff = buildPixelTIFF(fill: 0)
+        let start = tiff.count - (1 << 16)
+        tiff.replaceSubrange(start..., with: Data(repeating: 3, count: 1 << 16)) // 771 entries of type 0x0303
+        XCTAssertNoThrow(try EXIFKit.strip(from: tiff))
+        tiff.replaceSubrange(4..<8, with: withUnsafeBytes(of: UInt32(start).littleEndian) { Data($0) })
+        XCTAssertThrowsError(try EXIFKit.write(EXIFKit.read(from: tiff), to: tiff))
+        XCTAssertThrowsError(try EXIFKit.strip(from: tiff))
+    }
+
+    /// A damaged strip range that covers the metadata itself isn't image data: edits still work
+    func testStripRangeOverMetadataDoesNotBlockEdits() throws {
+        var tiff = buildPixelTIFF(fill: 3) { $0.ifd0.set(tagID: Tag.orientation, value: .short(1)) }
+        let entry = tiff.range(of: Data([0x11, 0x01, 4, 0, 1, 0, 0, 0]))!.upperBound
+        tiff.replaceSubrange(entry..<entry + 4, with: Data(count: 4)) // the strip now starts at 0
+        var structure = try EXIFKit.read(from: tiff)
+        structure.ifd0.set(tagID: Tag.orientation, value: .short(6))
+        XCTAssertEqual(try EXIFKit.read(from: EXIFKit.write(structure, to: tiff)).ifd0.value(for: Tag.orientation), .short(6))
+    }
+
+    func testRAFWithDamagedLengthsKeepsItsRawData() throws {
+        func setField(_ at: Int, _ value: Int, in raf: inout Data) {
+            raf.replaceSubrange(at..<at + 4, with: withUnsafeBytes(of: UInt32(value).bigEndian) { Data($0) })
+        }
+        func grown(_ raf: Data) throws -> Data {
+            var structure = try EXIFKit.read(from: raf)
+            structure.ifd0.set(tagID: Tag.artist, value: .ascii(String(repeating: "x", count: 300)))
+            return try EXIFKit.write(structure, to: raf)
+        }
+        let record = Data("BODY1234".utf8)
+        let raf = buildRAF(record: record)
+        let jpegLength = Int(raf[90]) << 8 | Int(raf[91]), headerLength = Int(raf[99])
+        XCTAssertEqual(try grown(raf).suffix(16), raf.suffix(16))
+        for reach in [4, headerLength + 8] { // into the raw data's header; into the raw data
+            var damaged = raf
+            setField(88, jpegLength + reach, in: &damaged)
+            XCTAssertThrowsError(try grown(damaged), "\(reach)")
+        }
+
+        // The scrubbed header reaches into the raw data, which happens to hold the serial number
+        var damaged = Data(raf.dropLast(16)) + Data(count: 4) + record + Data(count: 4)
+        XCTAssertEqual(try EXIFKit.strip(from: damaged).suffix(16), damaged.suffix(16))
+        setField(96, headerLength + 16, in: &damaged)
+        XCTAssertThrowsError(try EXIFKit.strip(from: damaged))
+    }
+
+    func testCR3WithDamagedBoxSizeKeepsItsImageData() throws {
+        func full(_ type: String, _ values: [UInt32]) -> Data {
+            var writer = ByteWriter(byteOrder: .bigEndian)
+            ([0] + values).forEach { writer.writeUInt32($0) }
+            return box(type, writer.data)
+        }
+        func track(_ offset: Int) -> Data { // one 7-byte sample
+            box("trak", box("mdia", box("minf", box("stbl", full("stsz", [0, 1, 7]) + full("stsc", [1, 1, 1, 1]) + full("co64", [1, 0, UInt32(offset)])))))
+        }
+        var ifd0 = IFD(), exif = IFD()
+        ifd0.set(tagID: Tag.make, value: .ascii("Canon"))
+        exif.set(tagID: Tag.isoSpeedRatings, value: .short(100))
+        let xmp = box("uuid", CR3Container.xmpUUID + Data(repeating: 0x20, count: 200))
+        func build(_ offset: Int) -> Data {
+            let cr3 = buildMinimalCR3(ifd0: ifd0, exif: exif, moovExtra: track(offset))
+            return cr3.dropLast(15) + xmp + cr3.suffix(15) // the 15-byte mdat box
+        }
+        let cr3 = build(build(0).count - 7)
+        XCTAssertEqual(try EXIFKit.strip(from: cr3).suffix(7), Data("RAWDATA".utf8))
+
+        func damaged(_ type: Data, by growth: Int) -> Data { // the size field just before `type`
+            var data = cr3
+            let at = data.range(of: type)!.lowerBound - 4
+            let size = Int(data[at + 2]) << 8 | Int(data[at + 3])
+            data.replaceSubrange(at..<at + 4, with: withUnsafeBytes(of: UInt32(size + growth).bigEndian) { Data($0) })
+            return data
+        }
+        for growth in [100, 1 << 24] { // into the track, whose tables locate the image; to the end of the file
+            let data = damaged(Data("CMT2".utf8), by: growth)
+            var structure = try EXIFKit.read(from: data)
+            XCTAssertEqual(try EXIFKit.write(structure, to: data), data)
+            structure.exifIFD!.set(tagID: Tag.userComment, value: .undefined(Data(count: 60)))
+            XCTAssertThrowsError(try EXIFKit.write(structure, to: data), "\(growth)")
+        }
+        XCTAssertThrowsError(try EXIFKit.strip(from: damaged(Data("uuid".utf8) + CR3Container.xmpUUID, by: 12)))
+    }
+
+    func testHEIFWithDamagedItemKeepsItsImageData() throws {
+        var structure = TIFFStructure(byteOrder: .bigEndian)
+        structure.ifd0.set(tagID: Tag.make, value: .ascii("Apple"))
+        let item = exifItem(TIFFSerializer.serialize(structure))
+        let image = Data(repeating: 0xAB, count: 4096)
+        /// Item 1: Exif, item 2: the image. `exifID` is the ID the Exif item is declared with, `exifOffset` where iloc puts item 1
+        func build(exifID: UInt8 = 1, exifOffset: Int? = nil, imageID: Int = 2, exifLength: Int? = nil, inIdat: Bool = false, track: Bool = false, imageInIdat: Bool = false) -> Data {
+            func infe(_ id: UInt8, _ type: String) -> Data { box("infe", Data([2, 0, 0, 0, 0, id, 0, 0]) + Data(type.utf8) + [0]) }
+            func head(_ start: Int) -> Data {
+                var iloc = ByteWriter(byteOrder: .bigEndian)
+                iloc.writeBytes([imageInIdat ? 1 : 0, 0, 0, 0, 0x44, 0, 0, 2])
+                let imageStart = start + (inIdat ? 0 : item.count)
+                let exifStart = exifOffset ?? (inIdat ? start - 8 - moov(start).count - item.count : start)
+                for (id, offset, length) in [(1, exifStart, exifLength ?? item.count), (imageID, imageStart, track ? 0 : image.count)] {
+                    let relative = imageInIdat && id == 2
+                    iloc.writeUInt16(UInt16(id))
+                    if imageInIdat { iloc.writeUInt16(relative ? 1 : 0) } // construction method: 1 = offset into idat
+                    iloc.writeUInt16(0); iloc.writeUInt16(1)
+                    iloc.writeUInt32(UInt32(relative ? 0 : max(offset, 0))); iloc.writeUInt32(UInt32(length)) // negative while only measuring
+                }
+                return box("ftyp", Data("heic".utf8) + Data(count: 4) + Data("mif1heic".utf8))
+                    + box("meta", Data(count: 4) + box("iinf", Data([0, 0, 0, 0, 0, 2]) + infe(exifID, "Exif") + infe(2, "hvc1")) + box("iloc", iloc.data) + (inIdat ? box("idat", item) : Data()) + (imageInIdat ? box("idat", image) : Data()))
+                    + moov(start)
+            }
+            func moov(_ start: Int) -> Data { // the image as a track's only sample
+                func full(_ type: String, _ values: [UInt32]) -> Data {
+                    var writer = ByteWriter(byteOrder: .bigEndian)
+                    ([0] + values).forEach { writer.writeUInt32($0) }
+                    return box(type, writer.data)
+                }
+                let tables = full("stsz", [UInt32(image.count), 1]) + full("stsc", [1, 1, 1, 1]) + full("stco", [1, UInt32(start + item.count)])
+                return track ? box("moov", box("trak", box("mdia", box("minf", box("stbl", tables))))) : Data()
+            }
+            return head(head(0).count + 8) + box("mdat", (inIdat ? Data() : item) + image)
+        }
+        func writes(_ heif: Data) -> [() throws -> Data] {
+            var longer = structure
+            longer.ifd0.set(tagID: Tag.model, value: .ascii(String(repeating: "x", count: 300)))
+            return [{ try EXIFKit.write(structure, to: heif) }, { try EXIFKit.write(longer, to: heif) }, { try EXIFKit.strip(from: heif) }]
+        }
+        let healthy = build()
+        for heif in [healthy, build(inIdat: true), build(track: true)] {
+            for write in writes(heif) { XCTAssertEqual(try write()[(heif.count - image.count)..<heif.count], image) }
+        }
+        let gridInIdat = build(imageInIdat: true)
+        XCTAssertNotNil(try EXIFKit.strip(from: gridInIdat).range(of: Data("idat".utf8) + image))
+        let idat = try XCTUnwrap(gridInIdat.range(of: Data("idat".utf8))).upperBound
+        // iloc places the Exif item in the image (in mdat or idat), or in the meta box; its entry has the image's ID; the image's iloc
+        // entry has the Exif item's ID; the Exif item reaches into a track's sample
+        for damaged in [build(exifOffset: healthy.count - 2000), build(exifOffset: idat, imageInIdat: true), build(exifOffset: 40), build(exifID: 2), build(imageID: 1),
+                        build(exifLength: item.count + 1000, track: true)] {
+            for (i, write) in writes(damaged).enumerated() {
+                if i == 0, let same = try? write() { XCTAssertEqual(same, damaged) } else { XCTAssertThrowsError(try write(), "\(i)") }
+            }
+        }
+    }
+
+    /// The image bytes survive, but not the entry or IFD that locates them
+    func testDamageThatHidesTheImageIsRefused() throws {
+        func patch(_ data: Data, _ find: [UInt8], _ replacement: [UInt8]) throws -> Data {
+            var data = data
+            data.replaceSubrange(try XCTUnwrap(data.range(of: Data(find))), with: replacement)
+            return data
+        }
+        // SubIFDs entry with an unknown type (decoders ignore it): a rewritten IFD0 would lose the entry
+        let tile = buildTIFF(imageIn: .subIFDTile, damage: .none)
+        let type = try patch(tile, [0x4A, 0x01, 4, 0], [0x4A, 0x01, 0x84, 0])
+        XCTAssertThrowsError(try EXIFKit.write(EXIFKit.read(from: type), to: type))
+        XCTAssertThrowsError(try EXIFKit.strip(from: type))
+        // IFD0's Artist claims 256 bytes more, over the IFDs after it
+        for place in [ImagePlace.subIFDTile, .thirdIFDJPEG, .chainedSubIFDStrip] {
+            let healthy = buildTIFF(imageIn: place, damage: .none)
+            let count = try patch(healthy, [0x3B, 0x01, 2, 0, 18, 0], [0x3B, 0x01, 2, 0, 18, 1])
+            XCTAssertThrowsError(try EXIFKit.strip(from: count), "\(place)")
+        }
+        // An Artist whose value lies in the file's header: all of it, or IFD0's offset
+        for offset in [UInt32(0), 4] {
+            var header = buildPixelTIFF(fill: 3) { $0.ifd0.set(tagID: Tag.artist, value: .long(offset)) }
+            header = try patch(header, [0x3B, 0x01, 4, 0, 1, 0], [0x3B, 0x01, 2, 0, 5, 0])
+            XCTAssertThrowsError(try EXIFKit.strip(from: header), "\(offset)")
+            var structure = try EXIFKit.read(from: header)
+            structure.ifd0.set(tagID: Tag.artist, value: .ascii("Someone Else"))
+            XCTAssertThrowsError(try EXIFKit.write(structure, to: header), "\(offset)")
+        }
+        // Big-endian: IFD0's offset starts with a zero, so only the byte order mark and magic number are lost
+        var big = TIFFStructure(byteOrder: .bigEndian)
+        big.ifd0.set(tagID: Tag.artist, value: .long(0))
+        var bigTIFF = try patch(TIFFSerializer.serialize(big), [0x01, 0x3B, 0, 4, 0, 0, 0, 1], [0x01, 0x3B, 0, 2, 0, 0, 0, 5])
+        big = try EXIFKit.read(from: bigTIFF)
+        big.ifd0.set(tagID: Tag.artist, value: .ascii("Someone Else"))
+        XCTAssertThrowsError(try EXIFKit.write(big, to: bigTIFF))
+        // The third IFD's Artist lies on the second's link to it
+        bigTIFF = buildTIFF(imageIn: .ifd0Strip, damage: .none)
+        let ifd1 = Int(try EXIFKit.read(from: bigTIFF).ifd0.nextIFDOffset)
+        let link = try patch(bigTIFF, [0x3B, 0x01, 2, 0, 12, 0, 0, 0], [0x3B, 0x01, 2, 0, 5, 0, 0, 0])
+        let value = try XCTUnwrap(link.range(of: Data([0x3B, 0x01, 2, 0, 5, 0, 0, 0]))).upperBound
+        bigTIFF = link
+        bigTIFF.replaceSubrange(value..<value + 4, with: withUnsafeBytes(of: UInt32(ifd1 + 2 + 2 * 12 - 1).littleEndian) { Data($0) })
+        XCTAssertThrowsError(try EXIFKit.strip(from: bigTIFF))
+        // A value that uses up the reader's budget, so StripOffsets itself isn't read
+        var tiff = buildPixelTIFF(fill: 3) {
+            $0.ifd0.set(tagID: Tag.imageDescription, value: .ascii("description"))
+            $0.ifd0.set(tagID: Tag.stripByteCounts, value: .long(1 << 16))
+        }
+        let strip = try XCTUnwrap(tiff.range(of: Data([0x11, 0x01, 4, 0, 1, 0, 0, 0])))
+        let start = tiff[strip.upperBound..<strip.upperBound + 4]
+        let table = (0..<64).reduce(into: Data()) { list, _ in list += start }, counts = (0..<64).reduce(into: Data()) { list, _ in list += [0, 0, 1, 0] }
+        for (tag, list) in [(UInt8(0x11), table), (0x17, counts)] {
+            let entry = try XCTUnwrap(tiff.range(of: Data([tag, 0x01, 4, 0, 1, 0, 0, 0]))).lowerBound
+            tiff.replaceSubrange(entry + 4..<entry + 12, with: [64, 0, 0, 0] + withUnsafeBytes(of: UInt32(tiff.count).littleEndian) { Data($0) })
+            tiff += list
+        }
+        XCTAssertNoThrow(try EXIFKit.strip(from: tiff))
+        let description = try XCTUnwrap(tiff.range(of: Data([0x0E, 0x01, 2, 0]))).upperBound
+        let offset = (0..<4).reduce(0) { $0 | Int(tiff[description + 4 + $1]) << (8 * $1) }
+        tiff.replaceSubrange(description..<description + 4, with: withUnsafeBytes(of: UInt32(tiff.count - offset).littleEndian) { Data($0) })
+        XCTAssertThrowsError(try EXIFKit.strip(from: tiff))
+        // The same in the third IFD, which a write doesn't replace
+        for next in [8, UInt32(tiff.count)] {
+            var ifd = IFD()
+            ifd.set(tagID: 0x0100, value: .long(640))
+            ifd.nextIFDOffset = next
+            tiff.replaceSubrange(4..<8, with: withUnsafeBytes(of: UInt32(tiff.count).littleEndian) { Data($0) })
+            tiff += IFDWriter.writeIFD(ifd, baseOffset: UInt32(tiff.count), byteOrder: .littleEndian)
+        }
+        XCTAssertThrowsError(try EXIFKit.strip(from: tiff))
+    }
+
+    /// Valid or decodable files whose layout looks unusual must stay editable
+    func testUnusualTIFFsStayEditable() throws {
+        func editThreeTimes(_ start: Data, _ label: String) throws {
+            var data = start
+            for length in [600, 700, 5] {
+                var structure = try EXIFKit.read(from: data)
+                structure.ifd0.set(tagID: Tag.artist, value: .ascii(String(repeating: "x", count: length)))
+                data = try EXIFKit.write(structure, to: data)
+                XCTAssertEqual(data.prefix(start.count).suffix(1 << 16), start.suffix(1 << 16), label)
+            }
+            XCTAssertEqual(try EXIFKit.strip(from: data).prefix(start.count).suffix(1 << 16), start.suffix(1 << 16), label)
+        }
+        // The strip's count is 400 too high, so what the first edit appends lies in its range
+        var tiff = buildPixelTIFF(fill: 3) { $0.ifd0.set(tagID: Tag.artist, value: .ascii("Jane Photographer")) }
+        try editThreeTimes(tiff, "exact")
+        let count = try XCTUnwrap(tiff.range(of: Data([0x17, 0x01, 4, 0, 1, 0, 0, 0]))).upperBound
+        tiff.replaceSubrange(count..<count + 4, with: [0x90, 0x01, 1, 0])
+        try editThreeTimes(tiff, "overstated")
+
+        // Most IFD0 entries are EXIF 3.0 UTF-8 (type 129)
+        var utf8 = buildPixelTIFF(fill: 3) { for tag in UInt16(0x9C9B)...0x9C9F { $0.ifd0.set(tagID: tag, value: .ascii("abc")) } }
+        for tag in UInt8(0x9B)...0x9F { utf8.replaceSubrange(try XCTUnwrap(utf8.range(of: Data([tag, 0x9C, 2, 0]))), with: [tag, 0x9C, 129, 0]) }
+        XCTAssertNoThrow(try EXIFKit.strip(from: utf8))
+    }
+
+    /// 1000 SubIFDs sharing one long strip table: refused quickly, not read 1000 times. An IFD chain back to IFD0 ends.
+    func testCraftedIFDsDoNotMultiplyWork() throws {
+        let count = 100_000, subIFDs = 900
+        var writer = ByteWriter(byteOrder: .littleEndian)
+        writer.writeBytes([0x49, 0x49]); writer.writeUInt16(42); writer.writeUInt32(8)
+        let list = 8 + 2 + 2 * 12 + 4, first = list + 4 * subIFDs, table = first + 30 * subIFDs
+        writer.writeUInt16(2)
+        for (tag, type, n, value) in [(0x0100, 4, 1, 640), (0x014A, 4, subIFDs, list)] {
+            writer.writeUInt16(UInt16(tag)); writer.writeUInt16(UInt16(type)); writer.writeUInt32(UInt32(n)); writer.writeUInt32(UInt32(value))
+        }
+        writer.writeUInt32(8) // the next IFD is IFD0
+        for i in 0..<subIFDs { writer.writeUInt32(UInt32(first + 30 * i)) }
+        for _ in 0..<subIFDs {
+            writer.writeUInt16(2)
+            for tag in [0x0111, 0x0117] {
+                writer.writeUInt16(UInt16(tag)); writer.writeUInt16(4); writer.writeUInt32(UInt32(count)); writer.writeUInt32(UInt32(table))
+            }
+            writer.writeUInt32(0)
+        }
+        let tiff = writer.data + Data(count: 4 * count)
+        let start = Date()
+        XCTAssertThrowsError(try EXIFKit.write(EXIFKit.read(from: tiff), to: tiff))
+        XCTAssertLessThan(Date().timeIntervalSince(start), 5)
+    }
+
+    func testRAFBlockOrderAndOffsetLimits() throws {
+        func field(_ at: Int, of raf: Data) -> Int { (0..<4).reduce(0) { $0 << 8 | Int(raf[at + $1]) } }
+        func set(_ at: Int, _ value: UInt32, in raf: inout Data) { raf.replaceSubrange(at..<at + 4, with: withUnsafeBytes(of: value.bigEndian) { Data($0) }) }
+        let raf = buildRAF(record: Data("BODY1234".utf8) + [0])
+        let (jpeg, jpegLength, header, headerLength, data) = (field(84, of: raf), field(88, of: raf), field(92, of: raf), field(96, of: raf), field(100, of: raf))
+        var structure = try EXIFKit.read(from: raf)
+        structure.ifd0.set(tagID: Tag.artist, value: .ascii(String(repeating: "x", count: 300)))
+
+        // Raw data first, then its header, then the preview
+        var reordered = raf.prefix(jpeg) + raf.suffix(16) + raf[header..<header + headerLength] + raf[jpeg..<jpeg + jpegLength]
+        set(84, UInt32(jpeg + 16 + headerLength), in: &reordered)
+        set(92, UInt32(jpeg + 16), in: &reordered)
+        set(100, UInt32(jpeg), in: &reordered)
+        for result in try [EXIFKit.write(structure, to: reordered), EXIFKit.strip(from: reordered)] {
+            XCTAssertEqual(result[jpeg..<jpeg + 16], raf.suffix(16))
+        }
+        XCTAssertEqual(data, raf.count - 16)
+
+        var overflowing = raf // moving this offset can't be stored
+        set(100, .max, in: &overflowing)
+        XCTAssertThrowsError(try EXIFKit.write(structure, to: overflowing))
+    }
+
+    func testCR3ChunksAndPreviewAreProtected() throws {
+        func full(_ type: String, _ values: [UInt32]) -> Data {
+            var writer = ByteWriter(byteOrder: .bigEndian)
+            ([0] + values).forEach { writer.writeUInt32($0) }
+            return box(type, writer.data)
+        }
+        var ifd0 = IFD()
+        ifd0.set(tagID: Tag.make, value: .ascii("Canon"))
+        let samples = Data(repeating: 0xAB, count: 600), preview = Data(repeating: 0xCD, count: 300)
+        let xmp = box("uuid", CR3Container.xmpUUID + Data(repeating: 0x20, count: 200))
+        // Two chunks: samples of 100 and 100 bytes, then one of 400. XMP follows the samples
+        func build(_ start: Int) -> Data {
+            let tables = full("stsz", [0, 3, 100, 100, 400]) + full("stsc", [2, 1, 2, 1, 2, 1, 1]) + full("stco", [2, UInt32(start), UInt32(start + 200)])
+            let cr3 = buildMinimalCR3(ifd0: ifd0, exif: IFD(), moovExtra: box("trak", box("mdia", box("minf", box("stbl", tables)))))
+            return cr3.dropLast(15) + box("mdat", samples) + xmp + box("uuid", CR3Container.previewUUID + preview)
+        }
+        let start = try XCTUnwrap(build(0).range(of: samples)).lowerBound
+        let cr3 = build(start)
+        let moov = try XCTUnwrap(ISOBMFFParser.parse(cr3).first { $0.type == "moov" })
+        XCTAssertEqual(ISOBMFFParser.chunkRanges(in: moov, fileSize: cr3.count), [start..<start + 200, start + 200..<start + 600])
+        XCTAssertNotNil(try EXIFKit.strip(from: cr3).range(of: preview))
+
+        // CMT2 claims the thumbnail box after it
+        let uuid = CR3Container.canonUUID + box("CMT1", TIFFSerializer.serialize(TIFFStructure(byteOrder: .littleEndian, ifd0: ifd0)))
+        var cmt2 = box("CMT2", TIFFSerializer.serialize(TIFFStructure(byteOrder: .littleEndian, ifd0: IFD())))
+        cmt2[2] += 1
+        let withThumbnail = box("ftyp", Data("crx ".utf8) + Data(count: 4) + Data("crx isom".utf8))
+            + box("moov", box("uuid", uuid + cmt2 + box("THMB", preview))) + box("mdat", samples)
+        var edited = try EXIFKit.read(from: withThumbnail)
+        edited.exifIFD = IFD()
+        edited.exifIFD!.set(tagID: Tag.userComment, value: .undefined(Data(count: 150)))
+        XCTAssertThrowsError(try EXIFKit.write(edited, to: withThumbnail))
+
+        // The XMP box claims 200 bytes more: into the preview
+        var damaged = cr3
+        damaged[try XCTUnwrap(cr3.range(of: xmp)).lowerBound + 2] += 1
+        XCTAssertThrowsError(try EXIFKit.strip(from: damaged))
+    }
+
+    /// Hostile sample tables: huge counts, sizes and 64-bit offsets
+    func testCraftedSampleTables() throws {
+        func full(_ type: String, _ values: [UInt32]) -> Data {
+            var writer = ByteWriter(byteOrder: .bigEndian)
+            ([0] + values).forEach { writer.writeUInt32($0) }
+            return box(type, writer.data)
+        }
+        for tables in [full("stsz", [.max, .max]) + full("stsc", [1, 1, .max, 1]) + full("co64", [.max, .max, .max, 0, 8]),
+                       full("stsz", [0, .max, 5]) + full("stsc", [.max, 0, .max, 1]) + full("stco", [0]),
+                       full("stsz", [1, 1]) + full("stsc", []) + full("stco", [1, 0])] {
+            let moov = try XCTUnwrap(ISOBMFFParser.parse(box("moov", box("trak", box("mdia", box("minf", box("stbl", tables)))))).first)
+            XCTAssertTrue(ISOBMFFParser.chunkRanges(in: moov, fileSize: 1000).allSatisfy { $0.lowerBound >= 0 && $0.upperBound <= 1000 })
+        }
+    }
 }

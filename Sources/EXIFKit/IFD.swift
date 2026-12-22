@@ -120,6 +120,11 @@ public struct IFDReader {
         at offset: Int,
         byteOrder: ByteOrder
     ) throws -> IFD {
+        try readIFD(from: data, at: offset, byteOrder: byteOrder, tags: nil)
+    }
+
+    /// Reads only `tags` (nil: all); the others' values, which may be damaged, don't count against the budget
+    static func readIFD(from data: Data, at offset: Int, byteOrder: ByteOrder, tags: Set<UInt16>?) throws -> IFD {
         var reader = ByteReader(data: data, byteOrder: byteOrder)
         try reader.seek(to: offset)
 
@@ -136,7 +141,15 @@ public struct IFDReader {
         // over and over would otherwise multiply memory use
         var budget = data.count
 
-        for _ in 0..<entryCount {
+        for i in 0..<Int(entryCount) {
+            if let tags {
+                try reader.seek(to: offset + 2 + i * 12)
+                guard try tags.contains(reader.readUInt16()) else {
+                    _ = try reader.readBytes(10)
+                    continue
+                }
+                try reader.seek(to: offset + 2 + i * 12)
+            }
             if let entry = try readEntry(from: &reader, tiffData: data, budget: &budget) {
                 entries.append(entry)
             }

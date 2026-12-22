@@ -136,11 +136,13 @@ public struct HEIFContainer {
         if newExifItem.count <= exifLocation.length {
             // In-place replacement (pad with zeros)
             mutableData.replaceSubrange(oldRange, with: newExifItem + Data(count: exifLocation.length - newExifItem.count))
+            try requireImageDataIntact(in: mutableData, from: data, meta: meta, iloc: iloc)
         } else {
             // Append strategy: wrap the new item in its own top-level mdat (keeping the
             // file a valid box sequence) and repoint the item's iloc extent at it.
             // The old copy is zeroed so replaced values (an old GPS position, say) don't linger.
             mutableData.resetBytes(in: oldRange)
+            try requireImageDataIntact(in: mutableData, from: data, meta: meta, iloc: iloc) // before iloc is patched
             var mdatHeader = ByteWriter(byteOrder: .bigEndian)
             mdatHeader.writeUInt32(UInt32(newExifItem.count + 8))
             mdatHeader.writeBytes(Data("mdat".utf8))
@@ -204,10 +206,38 @@ public struct HEIFContainer {
             }
         }
 
+        try requireImageDataIntact(in: mutableData, from: data, meta: meta, iloc: iloc)
         return mutableData
     }
 
     // MARK: - Helpers
+
+    /// Throws if `result` changed an image item or track of `original`, or the boxes that locate them. A damaged item
+    /// ID or offset can make a metadata item point at image data.
+    private static func requireImageDataIntact(in result: Data, from original: Data, meta: ISOBMFFBox, iloc: ISOBMFFBox) throws {
+        let images = Set(ISOBMFFParser.itemInfos(in: meta)
+            .filter { $0.type != Data("Exif".utf8) && $0.contentType != "application/rdf+xml" }.map(\.id))
+        let items = try ItemLocations(iloc).items
+        // An ID that iloc lists twice is damaged: one of the two is another item's
+        let uses = Dictionary(items.map { ($0.itemID, 1) }, uniquingKeysWith: +)
+        let idat = meta.child(ofType: "idat").map { $0.fileOffset..<$0.fileOffset + $0.totalSize }
+        let metaEnd = meta.fileOffset + meta.totalSize
+        // idat holds item data, metadata too; its image items are listed like the others
+        var ranges = idat.map { [meta.fileOffset..<$0.lowerBound, min($0.upperBound, metaEnd)..<metaEnd] } ?? [meta.fileOffset..<metaEnd]
+        for item in items where images.contains(item.itemID) || uses[item.itemID]! > 1 {
+            let extents = item.extents.compactMap { item.fileRange(of: $0, fileSize: original.count) }
+            if item.constructionMethod == 0 { ranges += extents }
+            if item.constructionMethod == 1, let idat {
+                ranges += extents.map { idat.lowerBound + 8 + $0.lowerBound..<idat.lowerBound + 8 + $0.upperBound }.filter { $0.upperBound <= idat.upperBound }
+            }
+        }
+        if let moov = try ISOBMFFParser.parse(original).first(where: { $0.type == "moov" }) { // image sequence
+            ranges += ISOBMFFParser.chunkRanges(in: moov, fileSize: original.count) + [moov.fileOffset..<moov.fileOffset + moov.totalSize]
+        }
+        guard TIFFFileContainer.changedRanges(ranges, in: result, from: original).isEmpty else {
+            throw EXIFError.writeFailed("The HEIF's metadata is damaged: this write would overwrite its image data")
+        }
+    }
 
     private struct ExifItemLocation {
         let item: ItemLocations.Item

@@ -262,7 +262,7 @@ public enum EXIFKit {
             var structure = try read(from: data, format: format)
             structure.removeIdentifyingMetadata(keepingExifIFD: structure.exifIFD?.entry(for: Tag.makerNote) != nil)
             var stripped = try write(structure, to: data, format: format)
-            TIFFFileContainer.scrubIdentifyingTags(in: &stripped, byteOrder: structure.byteOrder) // pages, SubIFDs
+            try TIFFFileContainer.scrubIdentifyingTags(in: &stripped, byteOrder: structure.byteOrder) // pages, SubIFDs
             // Before the last scrub, which goes by signature, not by offsets that may be damaged, and also cleans
             // JPEG copies older versions left after the raw data
             if format == .rw2 { try RAWContainer.requireRawDataIntact(in: stripped, from: data) }

@@ -135,6 +135,14 @@ public struct TIFFFileContainer {
             data.replaceSubrange((data.startIndex + 4)..<(data.startIndex + 8), with: writer.data)
         }
 
+        // An embedded block holds no image but the thumbnail, which a write may remove
+        if !embedded {
+            var edits = [ifd0Offset: (old: original.ifd0, new: newIFD0, offset: Int(newIFD0Offset))]
+            if let old = original.ifd1, let new = structure.ifd1, Int(original.ifd0.nextIFDOffset) != ifd0Offset {
+                edits[Int(original.ifd0.nextIFDOffset)] = (old, new, Int(newIFD0.nextIFDOffset))
+            }
+            try requireImageDataIntact(in: data, from: originalData, byteOrder: byteOrder, edits: edits)
+        }
         return data
     }
 
@@ -153,23 +161,14 @@ public struct TIFFFileContainer {
         guard let source = structure.sourceTIFFData,
               imageDataTags.union([0x014A, 0x0118]).allSatisfy({ structure.ifd0.value(for: $0) == original.ifd0.value(for: $0) })
         else { return false }
-        func numbers(_ value: TagValue?) -> [Int] {
-            switch value {
-            case .short(let v)?: return [Int(v)]
-            case .shorts(let v)?: return v.map(Int.init)
-            case .long(let v)?: return [Int(v)]
-            case .longs(let v)?: return v.map(Int.init)
-            default: return []
-            }
-        }
         // Real files have a handful of SubIFDs; a crafted pointer list mustn't multiply the work
         let subIFDs = Set(numbers(original.ifd0.value(for: 0x014A))).prefix(16).compactMap {
             try? IFDReader.readIFD(from: data, at: $0, byteOrder: original.byteOrder)
         }
         var ranges: Set<Range<Int>> = []
         for ifd in [original.ifd0] + (original.ifd1.map { [$0] } ?? []) + subIFDs {
-            for (offsets, counts) in [(0x0111, 0x0117), (0x0144, 0x0145), (Tag.jpegInterchangeFormat, Tag.jpegInterchangeFormatLength)] {
-                for (offset, count) in zip(numbers(ifd.value(for: UInt16(offsets))), numbers(ifd.value(for: UInt16(counts)))) {
+            for (offsets, counts) in imageRangeTags {
+                for (offset, count) in zip(numbers(ifd.value(for: offsets)), numbers(ifd.value(for: counts))) {
                     ranges.insert(offset..<offset + min(count, 1 << 20)) // a prefix tells images apart
                 }
             }
@@ -181,6 +180,133 @@ public struct TIFFFileContainer {
         return !comparable.isEmpty && comparable.allSatisfy {
             data[data.startIndex + $0.lowerBound..<data.startIndex + $0.upperBound]
                 == source[source.startIndex + $0.lowerBound..<source.startIndex + $0.upperBound]
+        }
+    }
+
+    private static func numbers(_ value: TagValue?) -> [Int] {
+        switch value {
+        case .short(let v)?: return [Int(v)]
+        case .shorts(let v)?: return v.map(Int.init)
+        case .long(let v)?: return [Int(v)]
+        case .longs(let v)?: return v.map(Int.init)
+        default: return []
+        }
+    }
+
+    private static let imageRangeTags: [(offsets: UInt16, counts: UInt16)] = [
+        (0x0111, 0x0117), (0x0144, 0x0145), (Tag.jpegInterchangeFormat, Tag.jpegInterchangeFormatLength),
+    ]
+
+    // Where an IFD's images are, and the layout decoders need to read them
+    private static let imageLayoutTags: Set<UInt16> = imageDataTags.union([
+        0x0100, 0x0101, 0x0102, 0x0103, 0x0106, 0x0115, 0x0116, 0x0142, 0x0143, 0x014A, 0x0118,
+    ])
+
+    /// The image layout tags in the IFD at `offset`, and the next IFD's offset. A tag whose entry can't be read is nil.
+    private static func imageLayout(in data: Data, at offset: Int, byteOrder: ByteOrder) -> (tags: [UInt16: [Int]?], next: Int)? {
+        guard let ifd = try? IFDReader.readIFD(from: data, at: offset, byteOrder: byteOrder, tags: imageLayoutTags),
+              let layout = try? IFDLayout(in: data, at: offset, byteOrder: byteOrder) else { return nil }
+        var tags: [UInt16: [Int]?] = [:]
+        for tag in layout.entries.keys where imageLayoutTags.contains(tag) {
+            tags.updateValue(ifd.value(for: tag).map(numbers), forKey: tag)
+        }
+        return (tags, Int(ifd.nextIFDOffset))
+    }
+
+    /// Throws if `result`, a write or scrub of `original`, changed image data that any of its IFDs records (the main
+    /// chain, where a CR2's raw data is in the 4th IFD, and SubIFDs), or what those IFDs say about it. A damaged count,
+    /// type or offset can make an IFD claim image bytes or other IFDs as its own values, which are then zeroed, or
+    /// make an entry unreadable, which is then dropped, though the photo still decodes.
+    /// shortcut: a range past the end of the file is skipped, since its count may be the damaged part, so a
+    /// truncated photo isn't protected; check it up to the end if those turn up damaged as well.
+    /// - Parameter edits: By offset in `original`, the IFDs a write replaced: as read, as written, and where they are now
+    private static func requireImageDataIntact(in result: Data, from original: Data, byteOrder: ByteOrder,
+                                               edits: [Int: (old: IFD, new: IFD, offset: Int)] = [:]) throws {
+        let damaged = EXIFError.writeFailed("The file's metadata is damaged: this write would overwrite its image data")
+        var reader = ByteReader(data: original, byteOrder: byteOrder)
+        try reader.seek(to: 4)
+        let ifd0Offset = Int(try reader.readUInt32())
+        // A damaged header can point into the image data, whose bytes are then "IFD0": most of its types are invalid
+        let types = try IFDLayout(in: original, at: ifd0Offset, byteOrder: byteOrder).entries.values.map { entry in
+            var reader = ByteReader(data: entry, byteOrder: byteOrder)
+            try reader.seek(to: 2)
+            return try reader.readUInt16()
+        }
+        guard types.filter({ (1...13).contains($0) || $0 == 129 }).count * 2 >= types.count else { // 129: EXIF 3.0 UTF-8
+            throw EXIFError.writeFailed("The file's header is damaged: it doesn't point at an IFD")
+        }
+
+        // An empty value's offset can be 0: a damaged count then claims the header.
+        reader = ByteReader(data: result, byteOrder: byteOrder)
+        try reader.seek(to: 4)
+        guard result.prefix(4) == original.prefix(4), Int(try reader.readUInt32()) == edits[ifd0Offset]?.offset ?? ifd0Offset else { throw damaged }
+
+        var pending = [ifd0Offset]
+        var visited = Set<Int>()
+        var ranges: [Range<Int>] = []
+        var budget = max(original.count, 1 << 16) // values in all IFDs: a crafted file can share one long table among many
+        while let offset = pending.popLast() {
+            guard offset >= 8, visited.count < 1000, visited.insert(offset).inserted,
+                  let before = imageLayout(in: original, at: offset, byteOrder: byteOrder) else { continue }
+            var expected = before.tags
+            let edit = edits[offset]
+            if let edit {
+                for tag in imageLayoutTags where edit.old.value(for: tag) != edit.new.value(for: tag) {
+                    if let value = edit.new.value(for: tag) { expected[tag] = numbers(value) } else { expected[tag] = nil }
+                }
+            }
+            // Only a replaced IFD may have moved or lead elsewhere
+            guard let after = imageLayout(in: result, at: edit?.offset ?? offset, byteOrder: byteOrder),
+                  after.tags == expected, edit != nil || after.next == before.next else { throw damaged }
+
+            func values(_ tag: UInt16) -> [Int] { (before.tags[tag] ?? nil) ?? [] }
+            budget -= before.tags.values.reduce(0) { $0 + ($1?.count ?? 0) }
+            guard budget >= 0 else { throw damaged }
+            for (offsets, counts) in imageRangeTags { ranges += zip(values(offsets), values(counts)).map { $0..<$0 + $1 } }
+            pending += values(0x014A).prefix(1000) + [before.next]
+        }
+        // A range over IFD0 itself is wrong: metadata there may change
+        var changed = changedRanges(ranges.filter { $0.upperBound <= original.count && !$0.contains(ifd0Offset) }, in: result, from: original)
+        guard !changed.isEmpty else { return }
+
+        // Some writers overstate the last strip's count, so it reaches into metadata after the image. That metadata
+        // runs to the range's end or the next image, with only zeros between. A damaged value inside the image has
+        // image bytes after it.
+        guard changed.count <= 16 else { throw damaged } // here and below: bounds the work on a crafted file
+        let starts = Set(ranges.map(\.lowerBound)).sorted()
+        changed = changedRanges(changed.flatMap { range in
+            let cuts = [range.lowerBound] + starts.filter { $0 > range.lowerBound && $0 < range.upperBound } + [range.upperBound]
+            return zip(cuts, cuts.dropFirst()).map { $0..<$1 }
+        }, in: result, from: original)
+        guard changed.count <= 16 else { throw damaged }
+        var metadata: [Range<Int>] = []
+        for offset in visited {
+            let ifd = try? IFDReader.readIFD(from: original, at: offset, byteOrder: byteOrder, tags: [Tag.exifIFDPointer, Tag.gpsIFDPointer])
+            for offset in [offset] + (ifd?.entries.compactMap { numbers($0.value).first } ?? []) {
+                metadata += ifdRanges(in: original, at: offset, byteOrder: byteOrder)
+            }
+        }
+        metadata.sort { $0.upperBound > $1.upperBound }
+        for range in changed {
+            var end = range.upperBound
+            for value in metadata where value.lowerBound > range.lowerBound && value.lowerBound < end {
+                guard value.upperBound >= end
+                        || original[(original.startIndex + value.upperBound)..<(original.startIndex + end)].allSatisfy({ $0 == 0 }) else { break }
+                end = value.lowerBound
+            }
+            guard end < range.upperBound, changedRanges([range.lowerBound..<end], in: result, from: original).isEmpty else { throw damaged }
+        }
+    }
+
+    /// The parts of `ranges`, all within `original`, that don't hold the same bytes in both. Overlaps are compared once.
+    static func changedRanges(_ ranges: [Range<Int>], in result: Data, from original: Data) -> [Range<Int>] {
+        var done = 0
+        return ranges.sorted(by: { $0.lowerBound < $1.lowerBound }).compactMap { range in
+            guard range.upperBound > done else { return nil }
+            let start = max(range.lowerBound, done)
+            done = range.upperBound
+            return done <= result.count && original[(original.startIndex + start)..<(original.startIndex + done)]
+                == result[(result.startIndex + start)..<(result.startIndex + done)] ? nil : start..<done
         }
     }
 
@@ -334,7 +460,8 @@ public struct TIFFFileContainer {
     /// any of them point to. A removed entry leaves its table (the others move up, so no value moves)
     /// and its value bytes are zeroed; a GPS IFD is zeroed whole.
     /// shortcut: a removed value's bytes are zeroed even if another entry shares them (no real file seen does).
-    static func scrubIdentifyingTags(in data: inout Data, byteOrder: ByteOrder) {
+    static func scrubIdentifyingTags(in data: inout Data, byteOrder: ByteOrder) throws {
+        let original = data
         var visited = Set<Int>()
         var imageTags = TIFFStructure.identifyingImageTags
         func scrub(_ offset: Int, removing tags: [UInt16]) {
@@ -383,6 +510,7 @@ public struct TIFFFileContainer {
         let dng = (try? IFDReader.readIFD(from: data, at: Int(ifd0), byteOrder: byteOrder))?.entry(for: TIFFStructure.dngVersion) != nil
         imageTags = TIFFStructure.identifyingImageTags + (dng ? [TIFFStructure.dngPrivateData] : [])
         scrub(Int(ifd0), removing: imageTags)
+        try requireImageDataIntact(in: data, from: original, byteOrder: byteOrder)
     }
 
     /// Zero an IFD's entry table and its out-of-line values.

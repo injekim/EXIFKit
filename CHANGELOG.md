@@ -67,8 +67,10 @@ These compile unchanged but act differently:
 - RW2: the EXIF IFD (ISO, exposure, MakerNote), GPS IFD and descriptive IFD0 tags (Software, DateTime,
   Artist, Copyright) are read from the JpgFromRaw, where Panasonic stores them, and edits are written there
   instead of as tags only Panasonic's parser sees; the RW2's own EXIF IFD and ISO tag (0x0017) follow them
-- RW2: a write or strip of a file whose damaged metadata points into the raw data throws instead of zeroing raw
-  bytes; one flipped byte in an entry count was enough to ruin a photo that still decoded
+- TIFF, DNG, RAW (including RAF and CR3) and HEIF: a write or strip compares the image data (raw data, previews,
+  thumbnails) and the entries that locate it before and after, and throws instead of returning a file that lost
+  either. One flipped byte in a count, type, length or item ID was enough for a write to ruin a photo that still opened
+- RAF: a raw data offset near 4 GB no longer traps when the preview grows
 - `latitude`/`longitude` return nil for out-of-range values such as Panasonic's 0xFFFFFFFF "no fix" placeholder,
   and `setGPSCoordinates` drops a "V" (measurement void) GPSStatus, which would mark the new position invalid
 

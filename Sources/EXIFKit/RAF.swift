@@ -79,10 +79,27 @@ public struct RAFContainer {
             let start = result.startIndex + jpegInfo.offset
             let end = start + jpegInfo.length
             result.replaceSubrange(start..<end, with: newJPEG)
+            try requireRawDataIntact(in: result, from: data)
             return result
         } else {
             // Different size — need to rebuild with adjusted offsets
-            return try rebuildRAF(data: data, jpegInfo: jpegInfo, newJPEG: newJPEG)
+            let result = try rebuildRAF(data: data, jpegInfo: jpegInfo, newJPEG: newJPEG)
+            try requireRawDataIntact(in: result, from: data)
+            return result
+        }
+    }
+
+    /// Throws if a write changed the raw data or its header, each found through the directory. A damaged JPEG length
+    /// can reach into them, and the JPEG's padding would then land there.
+    private static func requireRawDataIntact(in result: Data, from original: Data, fields: [Int] = [92, 100]) throws {
+        func block(_ field: Int, of data: Data) throws -> Data {
+            var reader = ByteReader(data: data, byteOrder: .bigEndian)
+            try reader.seek(to: field)
+            let start = Int(try reader.readUInt32()), length = Int(try reader.readUInt32())
+            return data.dropFirst(start).prefix(length)
+        }
+        guard try fields.allSatisfy({ try block($0, of: result) == block($0, of: original) }) else {
+            throw EXIFError.writeFailed("The RAF's header is damaged: this write would overwrite its raw data")
         }
     }
 
@@ -107,7 +124,9 @@ public struct RAFContainer {
             throw EXIFError.writeFailed("RAF: the preview JPEG doesn't start with its EXIF segment")
         }
         JPEGContainer.scrubEmbeddedMetadata(in: &result, from: jpegStart + 4 + (Int(result[app1 + 2]) << 8 | Int(result[app1 + 3])))
+        let written = result
         scrubRawDataHeader(in: &result, values: identifying)
+        try requireRawDataIntact(in: result, from: written, fields: [100]) // the header is meant to change
         return result
     }
 
@@ -255,10 +274,10 @@ public struct RAFContainer {
 
         if sizeDiff != 0 {
             // CFA header offset at byte 92
-            updateOffset(in: &result, at: 92, adjustment: sizeDiff, threshold: jpegInfo.offset)
+            try updateOffset(in: &result, at: 92, adjustment: sizeDiff, threshold: jpegInfo.offset)
             // CFA header length at byte 96 (doesn't change)
             // CFA data offset at byte 100
-            updateOffset(in: &result, at: 100, adjustment: sizeDiff, threshold: jpegInfo.offset)
+            try updateOffset(in: &result, at: 100, adjustment: sizeDiff, threshold: jpegInfo.offset)
             // CFA data length at byte 104 (doesn't change)
         }
 
@@ -266,7 +285,7 @@ public struct RAFContainer {
     }
 
     /// Update a big-endian UInt32 offset if it points past a threshold
-    private static func updateOffset(in data: inout Data, at position: Int, adjustment: Int, threshold: Int) {
+    private static func updateOffset(in data: inout Data, at position: Int, adjustment: Int, threshold: Int) throws {
         guard position + 4 <= data.count else { return }
         let current = Int(
             UInt32(data[data.startIndex + position]) << 24 |
@@ -275,7 +294,9 @@ public struct RAFContainer {
             UInt32(data[data.startIndex + position + 3])
         )
         if current > threshold {
-            let newValue = UInt32(current + adjustment).bigEndian
+            guard let newValue = UInt32(exactly: current + adjustment)?.bigEndian else {
+                throw EXIFError.writeFailed("RAF: the raw data offset is out of range")
+            }
             withUnsafeBytes(of: newValue) { buf in
                 for i in 0..<4 {
                     data[data.startIndex + position + i] = buf[i]
