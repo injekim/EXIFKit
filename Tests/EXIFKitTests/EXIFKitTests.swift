@@ -2750,6 +2750,108 @@ final class EXIFKitTests: XCTestCase {
         XCTAssertNoThrow(try EXIFKit.strip(from: utf8))
     }
 
+    /// Little-endian TIFF from pieces placed at fixed offsets; IFD entries are (tag, type, count, value)
+    private func assemble(_ size: Int, ifds: [(at: Int, entries: [(Int, Int, Int, Int)], next: Int)], bytes: [(at: Int, Data)] = []) -> Data {
+        var data = Data([0x49, 0x49, 42, 0, 8, 0, 0, 0]) + Data(count: size - 8)
+        for (at, entries, next) in ifds {
+            var writer = ByteWriter(byteOrder: .littleEndian)
+            writer.writeUInt16(UInt16(entries.count))
+            for (tag, type, count, value) in entries {
+                writer.writeUInt16(UInt16(tag)); writer.writeUInt16(UInt16(type)); writer.writeUInt32(UInt32(count)); writer.writeUInt32(UInt32(value))
+            }
+            writer.writeUInt32(UInt32(next))
+            data.replaceSubrange(at..<at + writer.data.count, with: writer.data)
+        }
+        for (at, piece) in bytes { data.replaceSubrange(at..<at + piece.count, with: piece) }
+        return data
+    }
+
+    /// The strip's count reaches into metadata after the image: allowed, whatever kind of metadata. Damage isn't.
+    func testMetadataAfterAnOverstatedStrip() throws {
+        let image = Data(repeating: 0xAB, count: 1000), date = Data("2024:01:02 03:04:05\0".utf8)
+        func build(counts: [Int], exif: [(Int, Int, Int, Int)], bytes: [(at: Int, Data)] = [], size: Int = 3000) -> Data {
+            // Strips share the image at 200; the EXIF IFD follows it at 1200
+            let list = counts.map { UInt32($0) }.reduce(into: ByteWriter(byteOrder: .littleEndian)) { $0.writeUInt32($1) }.data
+            let offsets = counts.reduce(into: ByteWriter(byteOrder: .littleEndian)) { writer, _ in writer.writeUInt32(200) }.data
+            let n = counts.count
+            return assemble(size, ifds: [
+                (8, [(0x0100, 4, 1, 10), (0x0111, 4, n, n == 1 ? 200 : 120), (0x0117, 4, n, n == 1 ? counts[0] : 140), (0x8769, 4, 1, 1200)], 0),
+                (1200, exif, 0),
+            ], bytes: [(200, image)] + (n == 1 ? [] : [(120, offsets), (140, list)]) + bytes)
+        }
+        func edit(_ tiff: Data) throws -> Data {
+            var structure = try EXIFKit.read(from: tiff)
+            structure.exifIFD?.set(tagID: Tag.dateTimeOriginal, value: .ascii("2025:01:02 03:04:05"))
+            structure.exifIFD?.set(tagID: Tag.userComment, value: .undefined(Data(count: 300))) // the IFD moves
+            return try EXIFKit.strip(from: EXIFKit.write(structure, to: tiff))
+        }
+        let dateEntry = (0x9003, 2, 20, 1300)
+        // Two strips share the image, one count is too high
+        var tiff = build(counts: [1000, 1004], exif: [dateEntry], bytes: [(1300, date)])
+        XCTAssertEqual(try edit(tiff)[200..<1200], image)
+        // The excess ends inside a UTF-8 (type 129) value, or the InteropIFD
+        tiff = build(counts: [1140], exif: [dateEntry, (0xA437, 129, 40, 1320)], bytes: [(1300, date), (1320, Data(repeating: 0x41, count: 40))])
+        XCTAssertEqual(try edit(tiff)[200..<1200], image)
+        XCTAssertNil(try edit(tiff).range(of: Data(repeating: 0x41, count: 40)), "the dropped value's bytes are zeroed")
+        var interop = Data([1, 0, 1, 0, 2, 0, 4, 0, 0, 0]) + Data("R98\0".utf8) + Data(count: 4)
+        tiff = build(counts: [1125], exif: [dateEntry, (0xA005, 4, 1, 1320)], bytes: [(1300, date), (1320, interop)])
+        XCTAssertEqual(try edit(tiff)[200..<1200], image)
+        // An IFD the reader rejects (1000 entries or more) isn't metadata
+        interop[0] = 0xE8; interop[1] = 3
+        tiff = build(counts: [1125], exif: [dateEntry, (0xA005, 4, 1, 1320)], bytes: [(1300, date), (1320, interop)], size: 20_000)
+        XCTAssertThrowsError(try edit(tiff))
+        // A damaged value covers the end of the image and runs on: up to 64 KB passes for metadata after it
+        tiff = build(counts: [100_000], exif: [(0x9003, 2, 150_000, 1300)], size: 200_000)
+        for at in 1300..<151_300 { tiff[at] = 0x55 }
+        XCTAssertThrowsError(try edit(tiff))
+    }
+
+    /// Images that overlap: all their bytes are protected, and one's excess ends where the next image starts
+    func testOverlappingImagesAreProtected() throws {
+        func longs(_ values: [Int]) -> Data { values.reduce(into: ByteWriter(byteOrder: .littleEndian)) { $0.writeUInt32(UInt32($1)) }.data }
+        func build(offsets: [Int], counts: [Int], artist: Int) -> Data {
+            assemble(2000, ifds: [(8, [(0x0100, 4, 1, 10), (0x0111, 4, 2, 100), (0x0117, 4, 2, 110), (0x013B, 2, 20, artist)], 0)],
+                     bytes: [(200, Data(repeating: 0xAB, count: 1800)), (100, longs(offsets)), (110, longs(counts))])
+        }
+        // The damaged Artist lies in the longer strip, after the end of the shorter one
+        XCTAssertThrowsError(try EXIFKit.strip(from: build(offsets: [200, 200], counts: [100, 1000], artist: 600)))
+        XCTAssertThrowsError(try EXIFKit.strip(from: build(offsets: [200, 300], counts: [1000, 10], artist: 600)))
+        XCTAssertNoThrow(try EXIFKit.strip(from: build(offsets: [200, 300], counts: [100, 100], artist: 600)))
+        // Image, Artist, image: the first strip's count reaches into the second image
+        let result = try EXIFKit.strip(from: build(offsets: [200, 620], counts: [500, 500], artist: 600))
+        XCTAssertEqual(result[620..<1120], Data(repeating: 0xAB, count: 500))
+        XCTAssertEqual(result[600..<620], Data(count: 20))
+    }
+
+    /// 40 pages, each strip's count reaching into the page's own Artist
+    func testManyPagesWithOverstatedStrips() throws {
+        let pages = 40, size = 300
+        var ifds: [(at: Int, entries: [(Int, Int, Int, Int)], next: Int)] = [], bytes: [(at: Int, Data)] = []
+        for i in 0..<pages {
+            let at = 8 + i * size
+            ifds.append((at, [(0x0100, 4, 1, 10), (0x0111, 4, 1, at + 80), (0x0117, 4, 1, 104), (0x013B, 2, 20, at + 180)], i + 1 < pages ? at + size : 0))
+            bytes += [(at + 80, Data(repeating: UInt8(i + 1), count: 100)), (at + 180, Data("Jane Photographer 12".utf8))]
+        }
+        let tiff = assemble(8 + pages * size, ifds: ifds, bytes: bytes)
+        let stripped = try EXIFKit.strip(from: tiff)
+        XCTAssertNil(stripped.range(of: Data("Jane".utf8)))
+        for i in 0..<pages { XCTAssertEqual(stripped[(88 + i * size)..<(188 + i * size)], Data(repeating: UInt8(i + 1), count: 100)) }
+    }
+
+    /// Pages with hundreds of EXIF pointers to one 65535-entry table, and a changed strip: the table isn't read each time
+    func testCraftedPointersDoNotMultiplyWork() throws {
+        let pointers = 990, page = 2 + 12 * (pointers + 2) + 4, artist = 100, table = 200 + 3 * page
+        var ifds: [(at: Int, entries: [(Int, Int, Int, Int)], next: Int)] = [(8, [(0x0100, 4, 1, 10), (0x013B, 2, 40, artist)], 200)]
+        for i in 0..<3 {
+            let strip = [(0x0111, 4, 1, artist - 2), (0x0117, 4, 1, 60)]
+            ifds.append((200 + i * page, strip + Array(repeating: (0x8769, 4, 1, table), count: pointers), i < 2 ? 200 + (i + 1) * page : 0))
+        }
+        let tiff = assemble(table + 2 + 65535 * 12 + 4, ifds: ifds, bytes: [(artist, Data(repeating: 0x41, count: 40)), (table, Data([0xFF, 0xFF]))])
+        let start = Date()
+        _ = try? EXIFKit.strip(from: tiff)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 5)
+    }
+
     /// 1000 SubIFDs sharing one long strip table: refused quickly, not read 1000 times. An IFD chain back to IFD0 ends.
     func testCraftedIFDsDoNotMultiplyWork() throws {
         let count = 100_000, subIFDs = 900

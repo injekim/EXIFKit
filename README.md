@@ -191,7 +191,7 @@ The library is layered: container parsers find TIFF data within each format, the
 TIFF-based files, RAF, CR3 and HEIF are checked after every write and strip. If the image data the file records (raw data, previews, thumbnails), or the entries that locate it, would be lost because the file's metadata is damaged, the call throws `EXIFError.writeFailed` and returns nothing. Other edits to a damaged file still work. Limits:
 
 - The check is cautious: a damaged entry that describes only a thumbnail also blocks edits, as rewriting the IFD would drop it. So can a TIFF whose strip byte counts are too high, if metadata and images are interleaved within the excess.
-- Not covered: image data recorded past the end of a truncated file; a damaged TIFF header that points into other metadata (such a file no longer opens anyway); and metadata decoders use, such as the MakerNote's white balance.
+- Not covered: image data recorded past the end of a truncated file; a damaged value over an image's last 64 KB that runs on past its end (it looks like metadata stored after the image); a damaged TIFF header that points into other metadata (such a file no longer opens anyway); and metadata decoders use, such as the MakerNote's white balance.
 
 ## Bug Fix History
 

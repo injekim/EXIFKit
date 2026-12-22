@@ -71,6 +71,7 @@ These compile unchanged but act differently:
   thumbnails) and the entries that locate it before and after, and throws instead of returning a file that lost
   either. One flipped byte in a count, type, length or item ID was enough for a write to ruin a photo that still opened
 - RAF: a raw data offset near 4 GB no longer traps when the preview grows
+- TIFF-based files: `strip` zeroes the bytes of EXIF 3.0 UTF-8 values such as Photographer; only the entry was removed
 - `latitude`/`longitude` return nil for out-of-range values such as Panasonic's 0xFFFFFFFF "no fix" placeholder,
   and `setGPSCoordinates` drops a "V" (measurement void) GPSStatus, which would mark the new position invalid
 

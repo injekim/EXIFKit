@@ -265,27 +265,37 @@ public struct TIFFFileContainer {
             for (offsets, counts) in imageRangeTags { ranges += zip(values(offsets), values(counts)).map { $0..<$0 + $1 } }
             pending += values(0x014A).prefix(1000) + [before.next]
         }
-        // A range over IFD0 itself is wrong: metadata there may change
-        var changed = changedRanges(ranges.filter { $0.upperBound <= original.count && !$0.contains(ifd0Offset) }, in: result, from: original)
+        // The bytes images cover, cut where the next one starts. A range over IFD0 itself is wrong: metadata there may change
+        ranges.removeAll(where: \.isEmpty)
+        var reach: [Int: Int] = [:]
+        for range in ranges where range.upperBound <= original.count && !range.contains(ifd0Offset) {
+            reach[range.lowerBound] = max(reach[range.lowerBound] ?? 0, range.upperBound)
+        }
+        let starts = Set(ranges.map(\.lowerBound)).sorted()
+        var covered = 0
+        let changed = changedRanges(zip(starts, starts.dropFirst() + [.max]).compactMap { start, next in
+            covered = max(covered, reach[start] ?? 0)
+            return start < covered ? start..<min(covered, next) : nil
+        }, in: result, from: original)
         guard !changed.isEmpty else { return }
 
         // Some writers overstate the last strip's count, so it reaches into metadata after the image. That metadata
         // runs to the range's end or the next image, with only zeros between. A damaged value inside the image has
-        // image bytes after it.
-        guard changed.count <= 16 else { throw damaged } // here and below: bounds the work on a crafted file
-        let starts = Set(ranges.map(\.lowerBound)).sorted()
-        changed = changedRanges(changed.flatMap { range in
-            let cuts = [range.lowerBound] + starts.filter { $0 > range.lowerBound && $0 < range.upperBound } + [range.upperBound]
-            return zip(cuts, cuts.dropFirst()).map { $0..<$1 }
-        }, in: result, from: original)
-        guard changed.count <= 16 else { throw damaged }
+        // image bytes after it, or runs on far past the image.
+        // shortcut: a damaged value over an image's last 64 KB and beyond its end passes for such metadata; if real
+        // files turn up damaged that way, decode the image to find where it ends.
         var metadata: [Range<Int>] = []
-        for offset in visited {
-            let ifd = try? IFDReader.readIFD(from: original, at: offset, byteOrder: byteOrder, tags: [Tag.exifIFDPointer, Tag.gpsIFDPointer])
-            for offset in [offset] + (ifd?.entries.compactMap { numbers($0.value).first } ?? []) {
-                metadata += ifdRanges(in: original, at: offset, byteOrder: byteOrder)
+        var seen = Set<Int>()
+        func collect(_ offset: Int, following pointers: [UInt16]) {
+            guard seen.insert(offset).inserted,
+                  let ifd = try? IFDReader.readIFD(from: original, at: offset, byteOrder: byteOrder, tags: Set(pointers)) else { return }
+            metadata += ifdRanges(in: original, at: offset, byteOrder: byteOrder)
+            for tag in pointers {
+                if let next = numbers(ifd.value(for: tag)).first { collect(next, following: tag == Tag.exifIFDPointer ? [Tag.interopIFDPointer] : []) }
             }
         }
+        for offset in visited { collect(offset, following: [Tag.exifIFDPointer, Tag.gpsIFDPointer]) }
+        guard changed.count * metadata.count <= 1 << 24 else { throw damaged } // bounds the work on a crafted file
         metadata.sort { $0.upperBound > $1.upperBound }
         for range in changed {
             var end = range.upperBound
@@ -294,7 +304,8 @@ public struct TIFFFileContainer {
                         || original[(original.startIndex + value.upperBound)..<(original.startIndex + end)].allSatisfy({ $0 == 0 }) else { break }
                 end = value.lowerBound
             }
-            guard end < range.upperBound, changedRanges([range.lowerBound..<end], in: result, from: original).isEmpty else { throw damaged }
+            guard range.upperBound - end <= 1 << 16,
+                  changedRanges([range.lowerBound..<end], in: result, from: original).isEmpty else { throw damaged }
         }
     }
 
@@ -552,7 +563,7 @@ struct IFDLayout {
             let typeRaw = try reader.readUInt16()
             // Type 13 (IFD) is a LONG, as in IFDReader
             let type = EXIFDataType(rawValue: typeRaw == 13 ? EXIFDataType.long.rawValue : typeRaw)
-            let size = Int(try reader.readUInt32()) * (type?.unitSize ?? 0)
+            let size = Int(try reader.readUInt32()) * (type?.unitSize ?? (typeRaw == 129 ? 1 : 0)) // 129: EXIF 3.0 UTF-8
             let valueOffset = Int(try reader.readUInt32())
             if size > 4, valueOffset + size <= data.count {
                 values[tag] = valueOffset..<valueOffset + size
